@@ -1,9 +1,14 @@
-import { Link } from '@inertiajs/react';
 import { ArrowUpRight, BookOpen, Package } from 'lucide-react';
 
 import OrderLayout from '@/components/OrderLayout';
+import OrderWithdrawal from '@/components/OrderWithdrawal';
 
-type Order = {
+import {
+    type WithdrawalInformation,
+    formatRefundAmount,
+} from '@/types/withdrawal';
+
+type Order = WithdrawalInformation & {
     id: number;
     name: string;
     email: string;
@@ -47,10 +52,26 @@ function safeTrackingUrl(value: string | null) {
 export default function ShowOrder({ order }: { order: Order }) {
     const trackingUrl = safeTrackingUrl(order.tracking_url);
 
-    const total = new Intl.NumberFormat('en-NL', {
-        style: 'currency',
-        currency: 'EUR',
-    }).format(Number(order.total_price));
+    const total = formatRefundAmount(order.total_price);
+
+    const isRefunded = order.refund_status === 'refunded';
+
+    const requiresReturn = Boolean(
+        order.shipped_at
+        || ['shipped', 'completed'].includes(
+            order.fulfillment_status,
+        )
+    );
+
+    const paymentStatus = isRefunded
+        ? 'Refunded'
+        : order.refund_status === 'partially_refunded'
+            ? 'Partially refunded'
+            : formatStatus(order.status);
+
+    const deliveryStatus = isRefunded && !requiresReturn
+        ? 'Not shipped'
+        : formatStatus(order.fulfillment_status);
 
     return (
         <OrderLayout
@@ -63,15 +84,21 @@ export default function ShowOrder({ order }: { order: Order }) {
         >
             <div className="space-y-8">
 
-                {/* Status */}
+                {/* Order status */}
                 <section className="grid gap-5 bg-[#eee7dc] p-6 sm:grid-cols-2">
                     <div>
                         <p className="text-sm text-[#564b40]">
                             Payment status
                         </p>
 
-                        <p className="mt-2 font-medium">
-                            {formatStatus(order.status)}
+                        <p
+                            className={`mt-2 font-medium ${
+                                isRefunded
+                                    ? 'text-emerald-800'
+                                    : ''
+                            }`}
+                        >
+                            {paymentStatus}
                         </p>
                     </div>
 
@@ -81,7 +108,7 @@ export default function ShowOrder({ order }: { order: Order }) {
                         </p>
 
                         <p className="mt-2 font-medium">
-                            {formatStatus(order.fulfillment_status)}
+                            {deliveryStatus}
                         </p>
                     </div>
                 </section>
@@ -112,33 +139,79 @@ export default function ShowOrder({ order }: { order: Order }) {
                         </div>
                     </div>
 
+                    {/* Original payment amount */}
                     <div className="mt-6 flex justify-between border-t border-[#70512f]/15 pt-5">
-                        <span>Total</span>
-                        <span className="font-semibold">{total}</span>
+                        <span>Original total</span>
+
+                        <span className="font-semibold">
+                            {total}
+                        </span>
                     </div>
+
+                    {/* Completed refund amount */}
+                    {Number(order.refunded_amount) > 0 && (
+                        <div className="mt-4 flex flex-wrap justify-between gap-3 bg-emerald-50 p-4 text-sm text-emerald-800">
+                            <span>Refunded amount</span>
+
+                            <span className="font-semibold">
+                                {formatRefundAmount(
+                                    order.refunded_amount,
+                                )}
+                            </span>
+                        </div>
+                    )}
                 </section>
 
-                {/* Address */}
+                {/* Withdrawal and refund information */}
+                <OrderWithdrawal
+                    orderId={order.id}
+                    requiresReturn={requiresReturn}
+                    withdrawal={order.withdrawal}
+                    refund_status={order.refund_status}
+                    refunded_amount={order.refunded_amount}
+                    refunded_at={order.refunded_at}
+                    can_withdraw={order.can_withdraw}
+                />
+
+                {/* Delivery address */}
                 <section className="border-b border-[#70512f]/20 pb-8">
                     <h2 className="font-serif text-2xl">
                         Delivery address
                     </h2>
 
                     <address className="mt-4 text-base not-italic leading-8 text-[#564b40]">
-                        {order.name}<br />
-                        {order.address}<br />
+                        {order.name}
+                        <br />
+
+                        {order.address}
+                        <br />
+
                         {order.postal_code} {order.city}
                     </address>
                 </section>
 
-                {/* Tracking */}
+                {/* Delivery tracking */}
                 <section className="border-b border-[#70512f]/20 pb-8">
                     <h2 className="font-serif text-2xl">
                         Delivery tracking
                     </h2>
 
-                    {order.tracking_number || trackingUrl ? (
+                    {isRefunded && !requiresReturn ? (
+                        <div className="mt-5 flex items-start gap-3 bg-[#eee7dc] p-4 text-sm leading-7 text-[#564b40]">
+                            <Package
+                                size={20}
+                                className="mt-1 shrink-0"
+                                aria-hidden="true"
+                            />
+
+                            <p>
+                                This order has been refunded
+                                and was not shipped.
+                            </p>
+                        </div>
+                    ) : order.tracking_number || trackingUrl ? (
                         <div className="mt-5 space-y-4">
+
                             {order.shipping_carrier && (
                                 <p className="text-sm">
                                     Carrier: {order.shipping_carrier}
@@ -147,13 +220,22 @@ export default function ShowOrder({ order }: { order: Order }) {
 
                             {order.tracking_number && (
                                 <p className="break-all text-sm">
-                                    Tracking number: {order.tracking_number}
+                                    Tracking number:{' '}
+                                    {order.tracking_number}
                                 </p>
                             )}
 
                             {order.shipped_at && (
                                 <p className="text-sm">
-                                    Shipped: {formatDate(order.shipped_at)}
+                                    Shipped:{' '}
+                                    {formatDate(order.shipped_at)}
+                                </p>
+                            )}
+
+                            {order.delivered_at && (
+                                <p className="text-sm">
+                                    Delivered:{' '}
+                                    {formatDate(order.delivered_at)}
                                 </p>
                             )}
 
@@ -165,7 +247,11 @@ export default function ShowOrder({ order }: { order: Order }) {
                                     className="inline-flex min-h-12 items-center gap-3 bg-[#70512f] px-6 py-3 text-sm font-semibold text-white hover:bg-[#56402a] focus-visible:outline-2"
                                 >
                                     Track your delivery
-                                    <ArrowUpRight size={17} aria-hidden="true" />
+
+                                    <ArrowUpRight
+                                        size={17}
+                                        aria-hidden="true"
+                                    />
                                 </a>
                             )}
                         </div>
@@ -182,34 +268,6 @@ export default function ShowOrder({ order }: { order: Order }) {
                                 when it becomes available.
                             </p>
                         </div>
-                    )}
-                </section>
-
-                {/* Returns */}
-                <section className="border-b border-[#70512f]/20 pb-8">
-                    <h2 className="font-serif text-2xl">
-                        Returns &amp; refunds
-                    </h2>
-
-                    <p className="mt-4 text-base leading-8 text-[#564b40]">
-                        If you would like to return your purchase,
-                        please read our Shipping &amp; Returns policy
-                        for information about your rights.
-                    </p>
-
-                    <Link
-                        href="/shipping-and-returns"
-                        className="mt-4 inline-flex min-h-11 items-center text-sm font-semibold text-[#70512f] underline underline-offset-4"
-                    >
-                        Shipping &amp; Returns
-                    </Link>
-                    {order.status === 'paid' && (
-                        <Link
-                            href={`/withdrawal?order=${order.id}`}
-                            className="mt-5 inline-flex min-h-12 items-center justify-center border border-[#70512f] px-6 py-3 text-sm font-semibold text-[#70512f] transition hover:bg-[#eee7dc]"
-                        >
-                            Withdraw from this order
-                        </Link>
                     )}
                 </section>
 

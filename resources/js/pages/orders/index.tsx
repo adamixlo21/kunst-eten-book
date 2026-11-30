@@ -1,9 +1,20 @@
 import { Link, router } from '@inertiajs/react';
-import { ArrowRight, BookOpen, LogOut } from 'lucide-react';
+import {
+    ArrowRight,
+    BookOpen,
+    LogOut,
+} from 'lucide-react';
 
 import OrderLayout from '@/components/OrderLayout';
 
-type Order = {
+import {
+    type WithdrawalInformation,
+    getWithdrawalLabel,
+    getRefundLabel,
+    formatRefundAmount,
+} from '@/types/withdrawal';
+
+type Order = WithdrawalInformation & {
     id: number;
     quantity: number;
     total_price: string;
@@ -17,17 +28,26 @@ type Props = {
     orders: Order[];
 };
 
-function formatPrice(value: string) {
-    return new Intl.NumberFormat('en-NL', {
-        style: 'currency',
-        currency: 'EUR',
-    }).format(Number(value));
-}
-
 function formatStatus(status: string) {
     return status
         .replaceAll('_', ' ')
         .replace(/^./, (character) => character.toUpperCase());
+}
+
+function getOrderStatus(order: Order): string {
+    if (order.refund_status) {
+        return getRefundLabel(order.refund_status);
+    }
+
+    if (order.withdrawal) {
+        return getWithdrawalLabel(order.withdrawal.status);
+    }
+
+    return formatStatus(
+        order.status === 'paid'
+            ? order.fulfillment_status
+            : order.status,
+    );
 }
 
 export default function MyOrders({ email, orders }: Props) {
@@ -36,7 +56,7 @@ export default function MyOrders({ email, orders }: Props) {
             title="My Orders"
             heading="My"
             accent="orders."
-            description="View your purchases and delivery information."
+            description="View your purchases, deliveries and refunds."
         >
             <div className="mb-8 flex flex-wrap items-center justify-between gap-4">
                 <p className="break-all text-sm text-[#564b40]">
@@ -78,17 +98,20 @@ export default function MyOrders({ email, orders }: Props) {
                                     </h2>
 
                                     <p className="mt-1 text-sm text-[#564b40]">
-                                        {new Date(order.created_at)
-                                            .toLocaleDateString('en-GB')}
+                                        {new Date(
+                                            order.created_at,
+                                        ).toLocaleDateString('en-GB')}
                                     </p>
                                 </div>
 
-                                <span className="bg-[#eee7dc] px-3 py-2 text-xs font-medium text-[#70512f]">
-                                    {formatStatus(
-                                        order.status === 'paid'
-                                            ? order.fulfillment_status
-                                            : order.status
-                                    )}
+                                <span
+                                    className={`px-3 py-2 text-xs font-medium ${
+                                        order.refund_status === 'refunded'
+                                            ? 'bg-emerald-50 text-emerald-800'
+                                            : 'bg-[#eee7dc] text-[#70512f]'
+                                    }`}
+                                >
+                                    {getOrderStatus(order)}
                                 </span>
                             </div>
 
@@ -111,17 +134,44 @@ export default function MyOrders({ email, orders }: Props) {
                                     </p>
 
                                     <p className="mt-1 text-sm font-semibold">
-                                        {formatPrice(order.total_price)}
+                                        {formatRefundAmount(
+                                            order.total_price,
+                                        )}
                                     </p>
                                 </div>
                             </div>
+
+                            {Number(order.refunded_amount) > 0 && (
+                                <div className="mb-5 flex flex-wrap justify-between gap-3 bg-emerald-50 p-4 text-sm text-emerald-800">
+                                    <span>Refunded amount</span>
+
+                                    <span className="font-semibold">
+                                        {formatRefundAmount(
+                                            order.refunded_amount,
+                                        )}
+                                    </span>
+                                </div>
+                            )}
+
+                            {order.withdrawal && (
+                                <p className="mb-5 text-xs text-[#564b40]">
+                                    Withdrawal reference:{' '}
+                                    {order.withdrawal.reference}
+                                </p>
+                            )}
 
                             <Link
                                 href={`/orders/${order.id}`}
                                 className="inline-flex min-h-11 items-center gap-3 text-sm font-semibold text-[#70512f] hover:underline focus-visible:outline-2"
                             >
-                                View order
-                                <ArrowRight size={17} aria-hidden="true" />
+                                {order.withdrawal || order.refund_status
+                                    ? 'View order and refund'
+                                    : 'View order'}
+
+                                <ArrowRight
+                                    size={17}
+                                    aria-hidden="true"
+                                />
                             </Link>
                         </article>
                     ))}

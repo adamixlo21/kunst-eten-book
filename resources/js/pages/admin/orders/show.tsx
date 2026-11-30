@@ -1,10 +1,9 @@
-
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Head, Link, router } from '@inertiajs/react';
+
 import {
     ArrowLeft,
     CheckCircle2,
-    Clock3,
     CreditCard,
     Mail,
     MapPin,
@@ -12,6 +11,7 @@ import {
     Phone,
     ShoppingBag,
     Truck,
+    ShieldAlert,
 } from 'lucide-react';
 
 type FulfillmentStatus =
@@ -19,6 +19,18 @@ type FulfillmentStatus =
     | 'processing'
     | 'shipped'
     | 'completed';
+
+type FulfillmentBlock = {
+    reason:
+        | 'unpaid'
+        | 'refunded'
+        | 'refund_pending'
+        | 'withdrawal_verified'
+        | 'withdrawal_unverified';
+
+    message: string;
+    withdrawal_id: number | null;
+};
 
 type Order = {
     id: number;
@@ -49,6 +61,8 @@ type Order = {
 
 type Props = {
     order: Order;
+    fulfillment_block: FulfillmentBlock | null;
+
     errors?: {
         fulfillment_status?: string;
         shipping_carrier?: string;
@@ -56,6 +70,7 @@ type Props = {
         tracking_url?: string;
     };
 };
+
 const fulfillmentOptions: {
     value: FulfillmentStatus;
     label: string;
@@ -83,6 +98,13 @@ const fulfillmentOptions: {
     },
 ];
 
+const fulfillmentRanks: Record<FulfillmentStatus, number> = {
+    unfulfilled: 0,
+    processing: 1,
+    shipped: 2,
+    completed: 3,
+};
+
 const formatCurrency = (value: number | string) =>
     new Intl.NumberFormat('en-GB', {
         style: 'currency',
@@ -102,24 +124,37 @@ function InfoCard({
                   }: {
     title: string;
     icon: typeof ShoppingBag;
-    children: React.ReactNode;
+    children: ReactNode;
 }) {
     return (
         <section className="border border-[#8a6a48]/20 bg-white p-6 sm:p-7">
             <div className="flex items-center gap-2 border-b border-[#8a6a48]/15 pb-5">
-                <Icon size={18} className="text-[#8a6a48]" />
-                <h2 className="font-serif text-xl font-light">{title}</h2>
+                <Icon
+                    size={18}
+                    className="text-[#8a6a48]"
+                />
+
+                <h2 className="font-serif text-xl font-light">
+                    {title}
+                </h2>
             </div>
 
-            <div className="mt-6">{children}</div>
+            <div className="mt-6">
+                {children}
+            </div>
         </section>
     );
 }
 
-export default function OrderShow({ order, errors }: Props) {
-    const [fulfillment, setFulfillment] = useState<FulfillmentStatus>(
-        order.fulfillment_status ?? 'unfulfilled',
-    );
+export default function OrderShow({
+                                      order,
+                                      fulfillment_block,
+                                      errors,
+                                  }: Props) {
+    const [fulfillment, setFulfillment] =
+        useState<FulfillmentStatus>(
+            order.fulfillment_status ?? 'unfulfilled',
+        );
 
     const [shippingCarrier, setShippingCarrier] = useState(
         order.shipping_carrier ?? '',
@@ -137,14 +172,56 @@ export default function OrderShow({ order, errors }: Props) {
 
     const isPaid = order.status === 'paid';
 
+    const canFulfill =
+        isPaid && fulfillment_block === null;
+
+    const isRefunded =
+        fulfillment_block?.reason === 'refunded';
+
+    const currentStatus =
+        order.fulfillment_status ?? 'unfulfilled';
+
     const hasChanges =
-        fulfillment !== (order.fulfillment_status ?? 'unfulfilled') ||
+        fulfillment !== currentStatus ||
         shippingCarrier !== (order.shipping_carrier ?? '') ||
         trackingNumber !== (order.tracking_number ?? '') ||
         trackingUrl !== (order.tracking_url ?? '');
 
+    function isOptionDisabled(
+        status: FulfillmentStatus,
+    ): boolean {
+        if (!canFulfill || saving) {
+            return true;
+        }
+
+        // Do not allow backwards status changes.
+        if (
+            fulfillmentRanks[status] <
+            fulfillmentRanks[currentStatus]
+        ) {
+            return true;
+        }
+
+        // The order must be shipped before completion.
+        if (
+            status === 'completed' &&
+            !['shipped', 'completed'].includes(currentStatus)
+        ) {
+            return true;
+        }
+
+        return false;
+    }
+
     const updateFulfillment = () => {
-        if (!isPaid || !hasChanges || saving) return;
+        if (
+            !canFulfill ||
+            !hasChanges ||
+            saving ||
+            isOptionDisabled(fulfillment)
+        ) {
+            return;
+        }
 
         router.patch(
             `/admin/orders/${order.id}/fulfillment`,
@@ -162,23 +239,25 @@ export default function OrderShow({ order, errors }: Props) {
                 onFinish: () => setSaving(false),
 
                 onSuccess: (page) => {
-                    const savedOrder = page.props.order as Order;
+                    const savedOrder =
+                        page.props.order as Order;
 
                     if (savedOrder) {
                         setFulfillment(
                             savedOrder.fulfillment_status
+                            ?? 'unfulfilled',
                         );
 
                         setShippingCarrier(
-                            savedOrder.shipping_carrier ?? ''
+                            savedOrder.shipping_carrier ?? '',
                         );
 
                         setTrackingNumber(
-                            savedOrder.tracking_number ?? ''
+                            savedOrder.tracking_number ?? '',
                         );
 
                         setTrackingUrl(
-                            savedOrder.tracking_url ?? ''
+                            savedOrder.tracking_url ?? '',
                         );
                     }
                 },
@@ -187,7 +266,8 @@ export default function OrderShow({ order, errors }: Props) {
     };
 
     const inputClass =
-        'mt-2 min-h-11 w-full border border-[#8a6a48]/25 bg-white px-3 py-3 text-sm text-[#25221f] outline-none transition focus:border-[#8a6a48] focus:ring-1 focus:ring-[#8a6a48] disabled:opacity-60';
+        'mt-2 min-h-11 w-full border border-[#8a6a48]/25 bg-white px-3 py-3 text-sm text-[#25221f] outline-none transition focus:border-[#8a6a48] focus:ring-1 focus:ring-[#8a6a48] disabled:cursor-not-allowed disabled:opacity-60';
+
     return (
         <>
             <Head
@@ -203,6 +283,7 @@ export default function OrderShow({ order, errors }: Props) {
                         className="mb-8 inline-flex items-center gap-2 text-sm text-[#746b61] transition hover:text-[#25221f]"
                     >
                         <ArrowLeft size={16} />
+
                         Back to Orders
                     </Link>
 
@@ -215,6 +296,7 @@ export default function OrderShow({ order, errors }: Props) {
 
                             <h1 className="font-serif text-4xl font-light sm:text-5xl">
                                 Order
+
                                 <span className="italic text-[#8a6a48]">
                                     {' '}#{order.id}
                                 </span>
@@ -222,15 +304,36 @@ export default function OrderShow({ order, errors }: Props) {
 
                             <p className="mt-4 text-sm text-[#746b61]">
                                 Placed on{' '}
+
                                 {order.created_at
                                     ? formatDate(order.created_at)
                                     : 'Unknown date'}
                             </p>
                         </div>
 
-                        <span className="inline-flex items-center gap-2 border border-[#8a6a48]/25 bg-white px-4 py-2 text-xs">
-                            <CreditCard size={15} className="text-[#8a6a48]" />
-                            Payment: <strong className="capitalize">{order.status}</strong>
+                        <span
+                            className={`inline-flex items-center gap-2 border px-4 py-2 text-xs ${
+                                isRefunded
+                                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                    : 'border-[#8a6a48]/25 bg-white'
+                            }`}
+                        >
+                            <CreditCard
+                                size={15}
+                                className={
+                                    isRefunded
+                                        ? 'text-emerald-700'
+                                        : 'text-[#8a6a48]'
+                                }
+                            />
+
+                            Payment:
+
+                            <strong className="capitalize">
+                                {isRefunded
+                                    ? 'Refunded'
+                                    : order.status}
+                            </strong>
                         </span>
                     </div>
 
@@ -238,19 +341,26 @@ export default function OrderShow({ order, errors }: Props) {
                     <div className="grid gap-6 lg:grid-cols-2">
 
                         {/* CUSTOMER */}
-                        <InfoCard title="Customer Information" icon={Mail}>
+                        <InfoCard
+                            title="Customer Information"
+                            icon={Mail}
+                        >
                             <div className="space-y-5 text-sm">
                                 <div>
                                     <p className="text-xs text-[#746b61]">
                                         Full Name
                                     </p>
-                                    <p className="mt-1 font-medium">{order.name}</p>
+
+                                    <p className="mt-1 font-medium">
+                                        {order.name}
+                                    </p>
                                 </div>
 
                                 <div>
                                     <p className="text-xs text-[#746b61]">
                                         Email Address
                                     </p>
+
                                     <a
                                         href={`mailto:${order.email}`}
                                         className="mt-1 block break-all font-medium hover:text-[#8a6a48]"
@@ -262,8 +372,10 @@ export default function OrderShow({ order, errors }: Props) {
                                 <div>
                                     <p className="flex items-center gap-1 text-xs text-[#746b61]">
                                         <Phone size={13} />
+
                                         Phone Number
                                     </p>
+
                                     {order.phone ? (
                                         <a
                                             href={`tel:${order.phone}`}
@@ -272,30 +384,44 @@ export default function OrderShow({ order, errors }: Props) {
                                             {order.phone}
                                         </a>
                                     ) : (
-                                        <p className="mt-1">Not provided</p>
+                                        <p className="mt-1">
+                                            Not provided
+                                        </p>
                                     )}
                                 </div>
                             </div>
                         </InfoCard>
 
-                        {/* DELIVERY */}
-                        <InfoCard title="Delivery Address" icon={MapPin}>
+                        {/* DELIVERY ADDRESS */}
+                        <InfoCard
+                            title="Delivery Address"
+                            icon={MapPin}
+                        >
                             <div className="space-y-2 text-sm leading-7">
-                                <p className="font-medium">{order.name}</p>
+                                <p className="font-medium">
+                                    {order.name}
+                                </p>
+
                                 <p>{order.address}</p>
+
                                 <p>
-                                    {order.postal_code} {order.city}
+                                    {order.postal_code}{' '}
+                                    {order.city}
                                 </p>
                             </div>
                         </InfoCard>
 
                         {/* ORDER INFORMATION */}
-                        <InfoCard title="Order Summary" icon={ShoppingBag}>
+                        <InfoCard
+                            title="Order Summary"
+                            icon={ShoppingBag}
+                        >
                             <div className="space-y-5 text-sm">
                                 <div className="flex justify-between gap-4">
                                     <span className="text-[#746b61]">
                                         Product
                                     </span>
+
                                     <span className="text-right font-medium">
                                         The Taste of Inspiration Book
                                     </span>
@@ -305,23 +431,61 @@ export default function OrderShow({ order, errors }: Props) {
                                     <span className="text-[#746b61]">
                                         Quantity
                                     </span>
-                                    <span>{order.quantity}</span>
+
+                                    <span>
+                                        {order.quantity}
+                                    </span>
                                 </div>
 
                                 <div className="flex justify-between border-t border-[#8a6a48]/15 pt-5">
                                     <span className="font-medium">
-                                        Total
+                                        Original Total
                                     </span>
+
                                     <span className="font-serif text-2xl text-[#8a6a48]">
-                                        {formatCurrency(order.total_price)}
+                                        {formatCurrency(
+                                            order.total_price,
+                                        )}
                                     </span>
                                 </div>
+
+                                {/* REFUND INFORMATION */}
+                                {isRefunded && (
+                                    <div className="border border-emerald-200 bg-emerald-50 p-4">
+                                        <div className="flex items-center gap-2 text-emerald-800">
+                                            <CheckCircle2
+                                                size={18}
+                                                aria-hidden="true"
+                                            />
+
+                                            <p className="font-semibold">
+                                                Payment refunded
+                                            </p>
+                                        </div>
+
+                                        <p className="mt-3 text-xs leading-6 text-emerald-800">
+                                            A completed refund has been
+                                            recorded for this order.
+                                            Further fulfillment is blocked.
+                                        </p>
+
+                                        {fulfillment_block?.withdrawal_id && (
+                                            <Link
+                                                href={`/admin/withdrawals/${fulfillment_block.withdrawal_id}`}
+                                                className="mt-3 inline-flex min-h-10 items-center text-xs font-semibold text-emerald-800 underline underline-offset-4"
+                                            >
+                                                View refund details
+                                            </Link>
+                                        )}
+                                    </div>
+                                )}
 
                                 {order.mollie_payment_id && (
                                     <div className="border-t border-[#8a6a48]/15 pt-5">
                                         <p className="text-xs text-[#746b61]">
                                             Mollie Payment ID
                                         </p>
+
                                         <p className="mt-2 break-all text-xs">
                                             {order.mollie_payment_id}
                                         </p>
@@ -333,32 +497,79 @@ export default function OrderShow({ order, errors }: Props) {
                         {/* FULFILLMENT */}
                         <section className="border border-[#8a6a48]/20 bg-[#eee7dc] p-6 sm:p-7">
                             <div className="flex items-center gap-2 border-b border-[#8a6a48]/20 pb-5">
-                                <Truck size={18} className="text-[#8a6a48]" />
+                                <Truck
+                                    size={18}
+                                    className="text-[#8a6a48]"
+                                />
+
                                 <h2 className="font-serif text-xl font-light">
                                     Fulfillment Status
                                 </h2>
                             </div>
 
                             <p className="mt-5 text-sm leading-6 text-[#746b61]">
-                                Track the preparation and delivery of this order.
-                                Payment status is managed separately by Mollie.
+                                Track the preparation and delivery
+                                of this order. Payment status is
+                                managed separately by Mollie.
                             </p>
 
+                            {/* FULFILLMENT BLOCK WARNING */}
+                            {fulfillment_block && (
+                                <div
+                                    role="alert"
+                                    className="mt-6 border border-amber-200 bg-amber-50 p-4 text-amber-900"
+                                >
+                                    <div className="flex items-start gap-3">
+                                        <ShieldAlert
+                                            size={21}
+                                            className="mt-0.5 shrink-0"
+                                            aria-hidden="true"
+                                        />
+
+                                        <div>
+                                            <h3 className="text-sm font-semibold">
+                                                {isRefunded
+                                                    ? 'Order refunded'
+                                                    : 'Fulfillment blocked'}
+                                            </h3>
+
+                                            <p className="mt-2 text-sm leading-6">
+                                                {fulfillment_block.message}
+                                            </p>
+
+                                            {fulfillment_block.withdrawal_id && (
+                                                <Link
+                                                    href={`/admin/withdrawals/${fulfillment_block.withdrawal_id}`}
+                                                    className="mt-3 inline-flex min-h-10 items-center text-sm font-semibold underline underline-offset-4"
+                                                >
+                                                    View withdrawal details
+                                                </Link>
+                                            )}
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* FULFILLMENT OPTIONS */}
                             <div className="mt-6 space-y-3">
                                 {fulfillmentOptions.map((option) => {
-                                    const selected = fulfillment === option.value;
+                                    const selected =
+                                        fulfillment === option.value;
+
+                                    const disabled =
+                                        isOptionDisabled(option.value);
 
                                     return (
                                         <label
                                             key={option.value}
-                                            className={`flex cursor-pointer items-start gap-3 border p-4 transition ${
+                                            className={`flex items-start gap-3 border p-4 transition ${
                                                 selected
                                                     ? 'border-[#8a6a48] bg-white'
-                                                    : 'border-[#8a6a48]/20 bg-white/50 hover:bg-white'
+                                                    : 'border-[#8a6a48]/20 bg-white/50'
                                             } ${
-                                                !isPaid
+                                                disabled
                                                     ? 'cursor-not-allowed opacity-60'
-                                                    : ''
+                                                    : 'cursor-pointer hover:bg-white'
                                             }`}
                                         >
                                             <input
@@ -366,8 +577,12 @@ export default function OrderShow({ order, errors }: Props) {
                                                 name="fulfillment_status"
                                                 value={option.value}
                                                 checked={selected}
-                                                onChange={() => setFulfillment(option.value)}
-                                                disabled={!isPaid || saving}
+                                                onChange={() =>
+                                                    setFulfillment(
+                                                        option.value,
+                                                    )
+                                                }
+                                                disabled={disabled}
                                                 className="mt-1 accent-[#8a6a48]"
                                             />
 
@@ -375,6 +590,7 @@ export default function OrderShow({ order, errors }: Props) {
                                                 <p className="text-sm font-medium">
                                                     {option.label}
                                                 </p>
+
                                                 <p className="mt-1 text-xs leading-5 text-[#746b61]">
                                                     {option.description}
                                                 </p>
@@ -406,12 +622,20 @@ export default function OrderShow({ order, errors }: Props) {
                                 </div>
 
                                 <p className="mt-3 text-sm leading-6 text-[#746b61]">
-                                    Add the delivery information that customers
-                                    can view through My Orders.
+                                    Add the delivery information that
+                                    customers can view through My Orders.
                                 </p>
 
+                                {!canFulfill && (
+                                    <p className="mt-3 text-xs leading-6 text-amber-800">
+                                        Delivery information is read-only
+                                        while fulfillment is blocked.
+                                    </p>
+                                )}
+
                                 <div className="mt-6 space-y-5">
-                                    {/* Shipping carrier */}
+
+                                    {/* SHIPPING CARRIER */}
                                     <div>
                                         <label
                                             htmlFor="shipping-carrier"
@@ -425,9 +649,13 @@ export default function OrderShow({ order, errors }: Props) {
                                             type="text"
                                             value={shippingCarrier}
                                             onChange={(event) =>
-                                                setShippingCarrier(event.target.value)
+                                                setShippingCarrier(
+                                                    event.target.value,
+                                                )
                                             }
-                                            disabled={!isPaid || saving}
+                                            disabled={
+                                                !canFulfill || saving
+                                            }
                                             placeholder="e.g. PostNL, DHL or DPD"
                                             maxLength={100}
                                             className={inputClass}
@@ -440,7 +668,7 @@ export default function OrderShow({ order, errors }: Props) {
                                         )}
                                     </div>
 
-                                    {/* Tracking number */}
+                                    {/* TRACKING NUMBER */}
                                     <div>
                                         <label
                                             htmlFor="tracking-number"
@@ -454,9 +682,13 @@ export default function OrderShow({ order, errors }: Props) {
                                             type="text"
                                             value={trackingNumber}
                                             onChange={(event) =>
-                                                setTrackingNumber(event.target.value)
+                                                setTrackingNumber(
+                                                    event.target.value,
+                                                )
                                             }
-                                            disabled={!isPaid || saving}
+                                            disabled={
+                                                !canFulfill || saving
+                                            }
                                             placeholder="Enter tracking number"
                                             maxLength={255}
                                             className={inputClass}
@@ -469,7 +701,7 @@ export default function OrderShow({ order, errors }: Props) {
                                         )}
                                     </div>
 
-                                    {/* Tracking URL */}
+                                    {/* TRACKING URL */}
                                     <div>
                                         <label
                                             htmlFor="tracking-url"
@@ -483,9 +715,13 @@ export default function OrderShow({ order, errors }: Props) {
                                             type="url"
                                             value={trackingUrl}
                                             onChange={(event) =>
-                                                setTrackingUrl(event.target.value)
+                                                setTrackingUrl(
+                                                    event.target.value,
+                                                )
                                             }
-                                            disabled={!isPaid || saving}
+                                            disabled={
+                                                !canFulfill || saving
+                                            }
                                             placeholder="https://..."
                                             maxLength={2048}
                                             className={inputClass}
@@ -498,14 +734,15 @@ export default function OrderShow({ order, errors }: Props) {
                                         )}
 
                                         <p className="mt-2 text-xs leading-5 text-[#746b61]">
-                                            Use the secure tracking link provided by
-                                            the delivery company.
+                                            Use the secure tracking link
+                                            provided by the delivery company.
                                         </p>
                                     </div>
                                 </div>
 
-                                {/* Shipment dates */}
-                                {(order.shipped_at || order.delivered_at) && (
+                                {/* SHIPMENT DATES */}
+                                {(order.shipped_at ||
+                                    order.delivered_at) && (
                                     <div className="mt-6 space-y-4 border-t border-[#8a6a48]/20 pt-5">
                                         {order.shipped_at && (
                                             <div>
@@ -514,7 +751,9 @@ export default function OrderShow({ order, errors }: Props) {
                                                 </p>
 
                                                 <p className="mt-1 text-sm font-medium">
-                                                    {formatDate(order.shipped_at)}
+                                                    {formatDate(
+                                                        order.shipped_at,
+                                                    )}
                                                 </p>
                                             </div>
                                         )}
@@ -526,15 +765,20 @@ export default function OrderShow({ order, errors }: Props) {
                                                 </p>
 
                                                 <p className="mt-1 text-sm font-medium">
-                                                    {formatDate(order.delivered_at)}
+                                                    {formatDate(
+                                                        order.delivered_at,
+                                                    )}
                                                 </p>
                                             </div>
                                         )}
                                     </div>
                                 )}
 
-                                {fulfillment === 'shipped' &&
-                                    order.shipping_email_status === 'pending' && (
+                                {/* SHIPPING EMAIL NOTICE */}
+                                {canFulfill &&
+                                    fulfillment === 'shipped' &&
+                                    order.shipping_email_status ===
+                                    'pending' && (
                                         <p className="mt-5 flex items-start gap-2 text-xs leading-6 text-[#70512f]">
                                             <Mail
                                                 size={16}
@@ -542,42 +786,58 @@ export default function OrderShow({ order, errors }: Props) {
                                                 aria-hidden="true"
                                             />
 
-                                            Saving this order as shipped will send a
-                                            shipping confirmation email to the customer.
+                                            Saving this order as shipped
+                                            will send a shipping
+                                            confirmation email to
+                                            the customer.
                                         </p>
                                     )}
                             </div>
 
-                            {!isPaid && (
-                                <p className="mt-5 flex items-start gap-2 text-xs leading-6 text-amber-800">
-                                    <Clock3 size={17} className="mt-1 shrink-0" />
-                                    Fulfillment can only be updated after
-                                    Mollie confirms payment.
-                                </p>
-                            )}
-
+                            {/* VALIDATION ERROR */}
                             {errors?.fulfillment_status && (
-                                <p className="mt-4 text-xs text-red-700">
+                                <div
+                                    role="alert"
+                                    className="mt-4 border border-red-200 bg-red-50 p-3 text-xs leading-6 text-red-700"
+                                >
                                     {errors.fulfillment_status}
-                                </p>
+                                </div>
                             )}
 
+                            {/* SAVE BUTTON */}
                             <button
                                 type="button"
                                 onClick={updateFulfillment}
-                                disabled={!isPaid || !hasChanges || saving}
+                                disabled={
+                                    !canFulfill ||
+                                    !hasChanges ||
+                                    saving ||
+                                    isOptionDisabled(fulfillment)
+                                }
                                 className="mt-6 inline-flex w-full items-center justify-center gap-2 bg-[#25221f] px-5 py-3.5 text-xs font-medium text-white transition hover:bg-[#8a6a48] disabled:cursor-not-allowed disabled:opacity-40"
                             >
-                                <Package size={16} />
-                                {saving ? 'Saving...' : 'Save Fulfillment & Tracking'}
+                                {!canFulfill ? (
+                                    <ShieldAlert size={16} />
+                                ) : (
+                                    <Package size={16} />
+                                )}
+
+                                {!canFulfill
+                                    ? 'Fulfillment blocked'
+                                    : saving
+                                        ? 'Saving...'
+                                        : 'Save Fulfillment & Tracking'}
                             </button>
 
-                            {order.fulfillment_status === 'completed' && (
-                                <p className="mt-4 flex items-center gap-2 text-xs text-green-800">
-                                    <CheckCircle2 size={16} />
-                                    This order is marked as completed.
-                                </p>
-                            )}
+                            {/* COMPLETED STATUS */}
+                            {order.fulfillment_status ===
+                                'completed' && (
+                                    <p className="mt-4 flex items-center gap-2 text-xs text-green-800">
+                                        <CheckCircle2 size={16} />
+
+                                        This order is marked as completed.
+                                    </p>
+                                )}
 
                             {/* SHIPPING EMAIL STATUS */}
                             <div className="mt-6 border-t border-[#8a6a48]/20 pt-5">
@@ -588,21 +848,26 @@ export default function OrderShow({ order, errors }: Props) {
 
                                     <span
                                         className={`px-3 py-1 text-[10px] font-semibold uppercase tracking-wider ${
-                                            order.shipping_email_status === 'sent'
+                                            order.shipping_email_status ===
+                                            'sent'
                                                 ? 'bg-emerald-100 text-emerald-800'
-                                                : order.shipping_email_status === 'sending'
+                                                : order.shipping_email_status ===
+                                                'sending'
                                                     ? 'bg-amber-100 text-amber-800'
                                                     : 'bg-stone-200 text-stone-700'
                                         }`}
                                     >
-                                        {order.shipping_email_status ?? 'pending'}
+                                        {order.shipping_email_status
+                                            ?? 'pending'}
                                     </span>
                                 </div>
 
                                 <p className="mt-3 text-sm text-[#62584c]">
-                                    {order.shipping_email_status === 'sent'
+                                    {order.shipping_email_status ===
+                                    'sent'
                                         ? 'Accepted by the email provider.'
-                                        : order.shipping_email_status === 'sending'
+                                        : order.shipping_email_status ===
+                                        'sending'
                                             ? 'Sending or delivery status uncertain. Check Resend before retrying.'
                                             : 'No shipping confirmation has been sent.'}
                                 </p>
@@ -610,13 +875,14 @@ export default function OrderShow({ order, errors }: Props) {
                                 {order.shipping_email_sent_at && (
                                     <p className="mt-2 text-xs text-[#746b61]">
                                         Accepted on{' '}
-                                        {new Date(order.shipping_email_sent_at).toLocaleString('en-GB')}
+
+                                        {formatDate(
+                                            order.shipping_email_sent_at,
+                                        )}
                                     </p>
                                 )}
                             </div>
-
                         </section>
-
                     </div>
                 </div>
             </main>

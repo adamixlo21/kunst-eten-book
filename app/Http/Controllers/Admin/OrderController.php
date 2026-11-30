@@ -3,18 +3,17 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Mail\OrderShipped;
 use App\Models\Order;
+use App\Models\Withdrawal;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use Inertia\Response;
-use App\Mail\OrderShipped;
-use Illuminate\Support\Facades\Mail;
-use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Validation\ValidationException;
-
-
 
 class OrderController extends Controller
 {
@@ -31,27 +30,123 @@ class OrderController extends Controller
     {
         return Inertia::render('admin/orders/show', [
             'order' => $order,
+
+            'fulfillment_block' =>
+                $this->getFulfillmentBlock($order),
         ]);
     }
 
     /**
-     * Legacy payment-status endpoint.
-     *
-     * Payment statuses must be updated by the payment
-     * integration, not manually by administrators.
+     * Determine whether fulfillment is allowed.
      */
-    public function updateStatus(Request $request, Order $order)
+    private function getFulfillmentBlock(Order $order): ?array
     {
-        abort(403, 'Payment status is managed by Mollie.');
+        // Only paid orders can be fulfilled.
+        if ($order->status !== 'paid') {
+            return [
+                'reason' => 'unpaid',
+
+                'message' =>
+                    'Only paid orders can be fulfilled.',
+
+                'withdrawal_id' => null,
+            ];
+        }
+
+        // Find an existing withdrawal, excluding notices
+        // that have been resolved as duplicate or invalid.
+        $withdrawal = $order->withdrawals()
+            ->whereNotIn(
+                'status',
+                Withdrawal::RESOLVED_STATUSES
+            )
+            ->orderByRaw(
+                'CASE WHEN verified_at IS NOT NULL THEN 0 ELSE 1 END'
+            )
+            ->oldest('id')
+            ->first();
+
+        // Completed refunds must prevent further fulfillment.
+        $refunded = $order->refunds()
+            ->where('status', 'refunded')
+            ->exists();
+
+        if ($refunded) {
+            return [
+                'reason' => 'refunded',
+
+                'message' =>
+                    'This order has been refunded. '
+                    .'Further fulfillment is blocked.',
+
+                'withdrawal_id' => $withdrawal?->id,
+            ];
+        }
+
+        // Prevent fulfillment while a refund is being processed
+        // or requires investigation.
+        $activeRefund = $order->refunds()
+            ->whereNotIn('status', [
+                'failed',
+                'canceled',
+                'refunded',
+            ])
+            ->exists();
+
+        if ($activeRefund) {
+            return [
+                'reason' => 'refund_pending',
+
+                'message' =>
+                    'A refund is pending or requires review. '
+                    .'Do not ship this order.',
+
+                'withdrawal_id' => $withdrawal?->id,
+            ];
+        }
+
+        // Prevent shipping while a legitimate or
+        // unresolved withdrawal exists.
+        if ($withdrawal) {
+            return [
+                'reason' => $withdrawal->verified_at
+                    ? 'withdrawal_verified'
+                    : 'withdrawal_unverified',
+
+                'message' => $withdrawal->verified_at
+                    ? 'This order has a verified withdrawal. '
+                    .'Further fulfillment is blocked.'
+                    : 'A withdrawal notice has been received. '
+                    .'Review the notice before fulfilling this order.',
+
+                'withdrawal_id' => $withdrawal->id,
+            ];
+        }
+
+        // No blocking withdrawals or refunds exist.
+        return null;
     }
 
     /**
-     * Update the progress of fulfilling a paid order.
+     * Payment status is managed by Mollie.
      */
+    public function updateStatus(
+        Request $request,
+        Order $order
+    ) {
+        abort(
+            403,
+            'Payment status is managed by Mollie.'
+        );
+    }
 
-
-    public function updateFulfillment(Request $request, Order $order)
-    {
+    /**
+     * Update fulfillment and delivery information.
+     */
+    public function updateFulfillment(
+        Request $request,
+        Order $order
+    ) {
         $validated = $request->validate([
             'fulfillment_status' => [
                 'required',
@@ -94,14 +189,24 @@ class OrderController extends Controller
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($lockedOrder->status !== 'paid') {
+            // Check fulfillment restrictions while
+            // holding the order lock.
+            $fulfillmentBlock = $this->getFulfillmentBlock(
+                $lockedOrder
+            );
+
+            if ($fulfillmentBlock) {
                 throw ValidationException::withMessages([
                     'fulfillment_status' =>
-                        'Only paid orders can be fulfilled.',
-                ]);
+                        $fulfillmentBlock['message'],
+                ])->redirectTo(
+                    route('admin.orders.show', [
+                        'order' => $order->id,
+                    ])
+                );
             }
 
-            // Prevent accidental backwards status changes.
+            // Prevent backwards status changes.
             $statusOrder = [
                 'unfulfilled' => 0,
                 'processing' => 1,
@@ -112,31 +217,51 @@ class OrderController extends Controller
             $currentStatus = $lockedOrder->fulfillment_status
                 ?? 'unfulfilled';
 
-            if ($statusOrder[$newStatus] < $statusOrder[$currentStatus]) {
-                throw ValidationException::withMessages([
-                    'fulfillment_status' =>
-                        'Fulfillment cannot be moved backwards.',
-                ]);
-            }
-
             if (
-                $newStatus === 'completed'
-                && !in_array($currentStatus, ['shipped', 'completed'], true)
+                !isset($statusOrder[$currentStatus])
+                || $statusOrder[$newStatus]
+                < $statusOrder[$currentStatus]
             ) {
                 throw ValidationException::withMessages([
                     'fulfillment_status' =>
-                        'The order must be shipped before it can be completed.',
-                ]);
+                        'Fulfillment cannot be moved backwards.',
+                ])->redirectTo(
+                    route('admin.orders.show', [
+                        'order' => $order->id,
+                    ])
+                );
             }
 
-            // Save tracking information when provided.
+            // An order must be shipped before it can
+            // be marked as completed.
+            if (
+                $newStatus === 'completed'
+                && !in_array(
+                    $currentStatus,
+                    ['shipped', 'completed'],
+                    true
+                )
+            ) {
+                throw ValidationException::withMessages([
+                    'fulfillment_status' =>
+                        'The order must be shipped before '
+                        .'it can be completed.',
+                ])->redirectTo(
+                    route('admin.orders.show', [
+                        'order' => $order->id,
+                    ])
+                );
+            }
+
+            // Save tracking information.
             foreach ([
                          'shipping_carrier',
                          'tracking_number',
                          'tracking_url',
                      ] as $field) {
                 if (array_key_exists($field, $validated)) {
-                    $lockedOrder->{$field} = $validated[$field];
+                    $lockedOrder->{$field} =
+                        $validated[$field];
                 }
             }
 
@@ -150,7 +275,7 @@ class OrderController extends Controller
                 $lockedOrder->shipped_at = now();
             }
 
-            // Record the confirmed delivery date.
+            // Record the delivery date.
             if (
                 $newStatus === 'completed'
                 && !$lockedOrder->delivered_at
@@ -159,13 +284,17 @@ class OrderController extends Controller
             }
 
             // Claim the shipping email before sending it.
+            // This prevents duplicate shipping emails.
             $shouldSend =
                 $newStatus === 'shipped'
-                && $lockedOrder->shipping_email_status === 'pending'
-                && $lockedOrder->shipping_email_sent_at === null;
+                && $lockedOrder->shipping_email_status
+                === 'pending'
+                && $lockedOrder->shipping_email_sent_at
+                === null;
 
             if ($shouldSend) {
-                $lockedOrder->shipping_email_status = 'sending';
+                $lockedOrder->shipping_email_status =
+                    'sending';
             }
 
             $lockedOrder->save();
@@ -174,10 +303,15 @@ class OrderController extends Controller
         });
 
         if (!$shouldSendEmail) {
-            return back()->with(
-                'success',
-                'Fulfillment and tracking information updated successfully.'
-            );
+            return redirect()
+                ->route('admin.orders.show', [
+                    'order' => $order->id,
+                ])
+                ->with(
+                    'success',
+                    'Fulfillment and tracking information '
+                    .'updated successfully.'
+                );
         }
 
         // Send the email outside the database transaction.
@@ -192,24 +326,36 @@ class OrderController extends Controller
                 'shipping_email_status' => 'sent',
                 'shipping_email_sent_at' => now(),
             ]);
-        } catch (\Throwable $exception) {
-            Log::error('Shipping email delivery uncertain or failed', [
-                'order_id' => $order->id,
-                'error' => $exception->getMessage(),
-            ]);
 
-            return back()->with(
-                'warning',
-                'The order and tracking information were saved, '
-                .'but email delivery could not be confirmed. '
-                .'Check Resend before retrying.'
+        } catch (\Throwable $exception) {
+            Log::error(
+                'Shipping email delivery uncertain or failed',
+                [
+                    'order_id' => $order->id,
+                    'error' => $exception->getMessage(),
+                ]
             );
+
+            return redirect()
+                ->route('admin.orders.show', [
+                    'order' => $order->id,
+                ])
+                ->with(
+                    'warning',
+                    'The order and tracking information were saved, '
+                    .'but email delivery could not be confirmed. '
+                    .'Check Resend before retrying.'
+                );
         }
 
-        return back()->with(
-            'success',
-            'Order marked as shipped and confirmation email sent.'
-        );
+        return redirect()
+            ->route('admin.orders.show', [
+                'order' => $order->id,
+            ])
+            ->with(
+                'success',
+                'Order marked as shipped and confirmation '
+                .'email sent.'
+            );
     }
-
 }

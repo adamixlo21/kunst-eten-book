@@ -6,6 +6,7 @@ use App\Mail\WithdrawalConfirmation;
 use App\Models\Order;
 use App\Models\Withdrawal;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 use Inertia\Inertia;
@@ -36,7 +37,9 @@ class WithdrawalController extends Controller
         ) {
             $order = Order::query()
                 ->whereKey($orderId)
-                ->whereRaw('LOWER(email) = ?', [$email])
+                ->whereRaw('LOWER(email) = ?', [
+                    Str::lower(trim($email)),
+                ])
                 ->first([
                     'id',
                     'name',
@@ -80,42 +83,90 @@ class WithdrawalController extends Controller
             ],
         ]);
 
-        $email = Str::lower(trim($validated['email']));
-
-        $orderNumber = ltrim(
-            trim($validated['order_number']),
-            '#'
+        $email = Str::lower(
+            trim($validated['email'])
         );
 
-        $order = null;
+        $orderNumber = trim(
+            ltrim(
+                trim($validated['order_number']),
+                '#'
+            )
+        );
 
+        // Normalize numeric order references.
         if (ctype_digit($orderNumber)) {
-            $order = Order::query()
-                ->whereKey($orderNumber)
-                ->whereRaw('LOWER(email) = ?', [$email])
-                ->first();
+            $orderNumber = ltrim($orderNumber, '0') ?: '0';
         }
 
-        $withdrawal = Withdrawal::create([
-            'order_id' => $order?->id,
+        $result = DB::transaction(function () use (
+            $validated,
+            $email,
+            $orderNumber
+        ) {
+            $order = null;
 
-            'reference' => 'WD-'.Str::upper(
-                    Str::random(12)
-                ),
+            // Lock the order to prevent simultaneous
+            // withdrawal submissions for the same purchase.
+            if (ctype_digit($orderNumber)) {
+                $order = Order::query()
+                    ->whereKey($orderNumber)
+                    ->whereRaw('LOWER(email) = ?', [$email])
+                    ->lockForUpdate()
+                    ->first();
+            }
 
-            'order_number' => $validated['order_number'],
-            'name' => $validated['name'],
-            'email' => $email,
+            // Check whether a withdrawal already exists.
+            if ($order) {
+                $existingWithdrawal = Withdrawal::query()
+                    ->where('order_id', $order->id)
+                    ->whereRaw('LOWER(email) = ?', [$email])
+                    ->oldest('submitted_at')
+                    ->oldest('id')
+                    ->first();
 
-            'quantity' => $order?->quantity,
+                if ($existingWithdrawal) {
+                    return [
+                        'withdrawal' => $existingWithdrawal,
+                        'created' => false,
+                    ];
+                }
+            }
 
-            'reason' => $validated['reason'] ?? null,
+            // Preserve unmatched notices for manual review.
+            $withdrawal = Withdrawal::create([
+                'order_id' => $order?->id,
 
-            'status' => 'submitted',
-            'submitted_at' => now(),
-        ]);
+                'reference' => 'WD-' . Str::upper(
+                        Str::random(12)
+                    ),
 
-        // The notice is saved even if email delivery fails.
+                'order_number' => $orderNumber,
+                'name' => $validated['name'],
+                'email' => $email,
+                'quantity' => $order?->quantity,
+                'reason' => $validated['reason'] ?? null,
+                'status' => 'submitted',
+                'submitted_at' => now(),
+            ]);
+
+            return [
+                'withdrawal' => $withdrawal,
+                'created' => true,
+            ];
+        });
+
+        $withdrawal = $result['withdrawal'];
+
+        // Do not generate another reference or send
+        // another email for an existing withdrawal.
+        if (!$result['created']) {
+            return redirect()
+                ->route('withdrawal.confirmation')
+                ->with('withdrawal_duplicate', true);
+        }
+
+        // Send confirmation only for newly created notices.
         try {
             Mail::to($withdrawal->email)->send(
                 new WithdrawalConfirmation($withdrawal)
@@ -124,13 +175,20 @@ class WithdrawalController extends Controller
             $withdrawal->update([
                 'confirmation_email_sent_at' => now(),
             ]);
+
         } catch (Throwable $exception) {
+            // The withdrawal remains recorded even
+            // when email delivery fails.
             report($exception);
         }
 
         return redirect()
             ->route('withdrawal.confirmation')
-            ->with('withdrawal_reference', $withdrawal->reference);
+            ->with(
+                'withdrawal_reference',
+                $withdrawal->reference
+            )
+            ->with('withdrawal_duplicate', false);
     }
 
     public function confirmation(Request $request)
@@ -139,12 +197,19 @@ class WithdrawalController extends Controller
             'withdrawal_reference'
         );
 
-        if (!$reference) {
-            return redirect()->route('withdrawal.index');
+        $duplicate = (bool) $request->session()->get(
+            'withdrawal_duplicate',
+            false
+        );
+
+        if (!$reference && !$duplicate) {
+            return redirect()
+                ->route('withdrawal.index');
         }
 
         return Inertia::render('withdrawal/confirmation', [
             'reference' => $reference,
+            'duplicate' => $duplicate,
         ])
             ->toResponse($request)
             ->header('Cache-Control', 'no-store, private');

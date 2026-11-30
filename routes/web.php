@@ -258,16 +258,23 @@ Route::middleware(['auth', 'admin'])
             AdminRefundController::class,
             'store',
         ])
-            ->middleware('throttle:5,1')
+            ->middleware('throttle:20,1')
             ->name('refunds.store');
 
         Route::patch('/withdrawals/{withdrawal}/refunds/{refund}/sync', [
             AdminRefundController::class,
             'synchronize',
         ])
-            ->middleware('throttle:20,1')
+            ->middleware('throttle:30,1')
             ->name('refunds.synchronize');
 
+
+        // Resolve duplicate or invalid withdrawal notices.
+        Route::patch('/withdrawals/{withdrawal}/resolve', [
+            AdminWithdrawalController::class,
+            'resolve',
+        ])
+            ->name('withdrawals.resolve');
 
 
     });

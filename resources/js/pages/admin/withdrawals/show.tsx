@@ -2,12 +2,22 @@ import { Head, Link, useForm } from '@inertiajs/react';
 import { ArrowLeft, ShieldCheck } from 'lucide-react';
 import { useEffect, type ReactNode } from 'react';
 
+import WithdrawalResolution from '@/components/admin/WithdrawalResolution';
+
 type Status =
     | 'submitted'
     | 'awaiting_return'
     | 'return_received'
     | 'refund_pending'
-    | 'closed';
+    | 'closed'
+    | 'duplicate'
+    | 'invalid';
+
+type DuplicateCandidate = {
+    id: number;
+    reference: string;
+    status: string;
+};
 
 type Withdrawal = {
     id: number;
@@ -25,6 +35,18 @@ type Withdrawal = {
     return_evidence_received_at: string | null;
     admin_notes: string | null;
 
+    // Resolution information
+    resolution_reason: string | null;
+    resolved_at: string | null;
+
+    duplicate_of: DuplicateCandidate | null;
+
+    resolved_by: {
+        id: number;
+        name: string;
+    } | null;
+
+    // Associated order
     order: {
         id: number;
         name: string;
@@ -35,6 +57,7 @@ type Withdrawal = {
         shipped_at: string | null;
     } | null;
 
+    // Refund history
     refunds: {
         id: number;
         reference: string;
@@ -48,11 +71,17 @@ type Withdrawal = {
     }[];
 };
 
+type Props = {
+    withdrawal: Withdrawal;
+    duplicate_candidates: DuplicateCandidate[];
+    can_resolve: boolean;
+};
+
 const inputClass =
-    'mt-2 min-h-12 w-full border border-[#70512f]/25 bg-white px-4 py-3 text-sm focus:outline-2 focus:outline-[#70512f]';
+    'mt-2 min-h-12 w-full border border-[#70512f]/25 bg-white px-4 py-3 text-sm focus:outline-2 focus:outline-[#70512f] disabled:cursor-not-allowed disabled:opacity-50';
 
 const buttonClass =
-    'mt-5 min-h-12 w-full bg-[#25221f] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#70512f] disabled:opacity-40';
+    'mt-5 min-h-12 w-full bg-[#25221f] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#70512f] disabled:cursor-not-allowed disabled:opacity-40';
 
 function formatStatus(status: string) {
     return status
@@ -61,7 +90,9 @@ function formatStatus(status: string) {
 }
 
 function formatDate(value: string | null) {
-    if (!value) return 'Not recorded';
+    if (!value) {
+        return 'Not recorded';
+    }
 
     return new Date(value).toLocaleString('en-GB', {
         dateStyle: 'medium',
@@ -116,18 +147,28 @@ function Detail({
     );
 }
 
-function ErrorMessage({ message }: {
+function ErrorMessage({
+                          message,
+                      }: {
     message?: string;
 }) {
     return message ? (
-        <p role="alert" className="mt-2 text-sm text-red-700">
+        <p
+            role="alert"
+            className="mt-2 text-sm text-red-700"
+        >
             {message}
         </p>
     ) : null;
 }
 
-export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; }) {
-    const endpoint = `/admin/withdrawals/${withdrawal.id}`;
+export default function WithdrawalShow({
+                                           withdrawal,
+                                           duplicate_candidates,
+                                           can_resolve,
+                                       }: Props) {
+    const endpoint =
+        `/admin/withdrawals/${withdrawal.id}`;
 
     const orderForm = useForm({
         order_id: withdrawal.order_id
@@ -150,14 +191,55 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
     const evidenceForm = useForm({
         evidence_notes: '',
     });
+
+    const refundForm = useForm<{
+        confirmed: boolean;
+        refund?: string;
+    }>({
+        confirmed: false,
+    });
+
+    const syncRefundForm = useForm({});
+
     useEffect(() => {
         notesForm.setData(
             'admin_notes',
-            withdrawal.admin_notes ?? ''
+            withdrawal.admin_notes ?? '',
         );
     }, [withdrawal.admin_notes]);
 
-    const isVerified = Boolean(withdrawal.verified_at);
+    useEffect(() => {
+        statusForm.setData(
+            'status',
+            withdrawal.status,
+        );
+    }, [withdrawal.status]);
+
+    useEffect(() => {
+        orderForm.setData(
+            'order_id',
+            withdrawal.order_id
+                ? String(withdrawal.order_id)
+                : '',
+        );
+    }, [withdrawal.order_id]);
+
+    const isVerified = Boolean(
+        withdrawal.verified_at,
+    );
+
+    const isResolved = [
+        'duplicate',
+        'invalid',
+    ].includes(withdrawal.status);
+
+    const isClosed =
+        withdrawal.status === 'closed';
+
+    const canManageReturn =
+        isVerified
+        && !isResolved
+        && !isClosed;
 
     const requiresReturn = Boolean(
         withdrawal.order?.shipped_at
@@ -180,13 +262,23 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
             'return_received',
             'refund_pending',
         ],
+
         awaiting_return: [
             'return_received',
             'refund_pending',
         ],
-        return_received: ['refund_pending'],
+
+        return_received: [
+            'refund_pending',
+        ],
+
         refund_pending: [],
+
         closed: [],
+
+        duplicate: [],
+
+        invalid: [],
     };
 
     const availableStatuses = [
@@ -195,23 +287,18 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
     ].filter((status) =>
         status !== 'refund_pending'
         || canPrepareRefund
-        || withdrawal.status === 'refund_pending'
+        || withdrawal.status === 'refund_pending',
     );
 
     const refundedAmount = withdrawal.refunds
-        .filter((refund) => refund.status === 'refunded')
+        .filter((refund) =>
+            refund.status === 'refunded',
+        )
         .reduce(
-            (total, refund) => total + Number(refund.amount),
+            (total, refund) =>
+                total + Number(refund.amount),
             0,
         );
-    const refundForm = useForm<{
-        confirmed: boolean;
-        refund?: string;
-    }>({
-        confirmed: false,
-    });
-
-    const syncRefundForm = useForm({});
 
     const hasActiveRefund = withdrawal.refunds.some(
         (refund) =>
@@ -219,26 +306,38 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
     );
 
     const canIssueRefund =
-        isVerified
+        !isResolved
+        && isVerified
         && withdrawal.status === 'refund_pending'
         && canPrepareRefund
         && !hasActiveRefund;
 
+    const canLinkOrder =
+        !isVerified
+        && !isResolved
+        && withdrawal.status === 'submitted'
+        && withdrawal.refunds.length === 0;
+
     return (
         <>
-            <Head title={`Withdrawal ${withdrawal.reference}`} />
+            <Head
+                title={`Withdrawal ${withdrawal.reference}`}
+            />
 
             <main className="min-h-screen bg-[#f7f3ec] p-5 text-[#25221f] sm:p-8 lg:p-10">
                 <div className="mx-auto max-w-6xl">
 
+                    {/* BACK */}
                     <Link
                         href="/admin/withdrawals"
                         className="mb-8 inline-flex items-center gap-2 text-sm text-[#70512f]"
                     >
                         <ArrowLeft size={16} />
+
                         Back to Withdrawals
                     </Link>
 
+                    {/* HEADER */}
                     <header className="mb-8 border-b border-[#70512f]/20 pb-8">
                         <p className="text-xs font-semibold uppercase tracking-[0.15em] text-[#70512f]">
                             Customer Care
@@ -248,14 +347,61 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                             Withdrawal.
                         </h1>
 
-                        <p className="mt-3 text-sm text-[#746b61]">
-                            {withdrawal.reference}
-                        </p>
+                        <div className="mt-3 flex flex-wrap items-center gap-4">
+                            <p className="text-sm text-[#746b61]">
+                                {withdrawal.reference}
+                            </p>
+
+                            <span
+                                className={`px-3 py-2 text-xs font-medium ${
+                                    isClosed
+                                        ? 'bg-emerald-50 text-emerald-800'
+                                        : isResolved
+                                            ? 'bg-stone-200 text-stone-700'
+                                            : 'bg-[#eee7dc] text-[#70512f]'
+                                }`}
+                            >
+                                {formatStatus(
+                                    withdrawal.status,
+                                )}
+                            </span>
+                        </div>
                     </header>
+
+                    {/* RESOLVED NOTICE */}
+                    {isResolved && (
+                        <div
+                            role="status"
+                            className="mb-6 border border-[#70512f]/20 bg-[#eee7dc] p-5"
+                        >
+                            <h2 className="font-serif text-xl">
+                                {withdrawal.status === 'duplicate'
+                                    ? 'Duplicate withdrawal'
+                                    : 'Invalid withdrawal'}
+                            </h2>
+
+                            <p className="mt-3 text-sm leading-7 text-[#564b40]">
+                                This withdrawal notice has been
+                                resolved and preserved for your records.
+                                Verification, returns and refund
+                                creation are no longer available.
+                            </p>
+
+                            {withdrawal.duplicate_of && (
+                                <Link
+                                    href={`/admin/withdrawals/${withdrawal.duplicate_of.id}`}
+                                    className="mt-4 inline-flex min-h-10 items-center text-sm font-semibold text-[#70512f] underline underline-offset-4"
+                                >
+                                    View original withdrawal:{' '}
+                                    {withdrawal.duplicate_of.reference}
+                                </Link>
+                            )}
+                        </div>
+                    )}
 
                     <div className="grid items-start gap-6 lg:grid-cols-2">
 
-                        {/* Customer withdrawal */}
+                        {/* CUSTOMER WITHDRAWAL */}
                         <Section title="Withdrawal Information">
                             <div className="space-y-5">
                                 <Detail
@@ -275,17 +421,24 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
 
                                 <Detail
                                     label="Quantity"
-                                    value={withdrawal.quantity ?? 'Unknown'}
+                                    value={
+                                        withdrawal.quantity
+                                        ?? 'Unknown'
+                                    }
                                 />
 
                                 <Detail
                                     label="Submitted"
-                                    value={formatDate(withdrawal.submitted_at)}
+                                    value={formatDate(
+                                        withdrawal.submitted_at,
+                                    )}
                                 />
 
                                 <Detail
                                     label="Status"
-                                    value={formatStatus(withdrawal.status)}
+                                    value={formatStatus(
+                                        withdrawal.status,
+                                    )}
                                 />
 
                                 <div className="border-t border-[#70512f]/15 pt-5">
@@ -294,13 +447,14 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                     </p>
 
                                     <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-7">
-                                        {withdrawal.reason || 'No reason provided.'}
+                                        {withdrawal.reason
+                                            || 'No reason provided.'}
                                     </p>
                                 </div>
                             </div>
                         </Section>
 
-                        {/* Associated order */}
+                        {/* ASSOCIATED ORDER */}
                         <Section title="Associated Order">
                             {withdrawal.order ? (
                                 <div className="space-y-5">
@@ -329,21 +483,21 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                     <Detail
                                         label="Payment status"
                                         value={formatStatus(
-                                            withdrawal.order.status
+                                            withdrawal.order.status,
                                         )}
                                     />
 
                                     <Detail
                                         label="Fulfillment"
                                         value={formatStatus(
-                                            withdrawal.order.fulfillment_status
+                                            withdrawal.order.fulfillment_status,
                                         )}
                                     />
 
                                     <Detail
                                         label="Order total"
                                         value={formatPrice(
-                                            withdrawal.order.total_price
+                                            withdrawal.order.total_price,
                                         )}
                                     />
                                 </div>
@@ -353,15 +507,18 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                 </p>
                             )}
 
-                            {!isVerified && (
+                            {canLinkOrder && !withdrawal.order_id && (
                                 <form
                                     className="mt-6 border-t border-[#70512f]/15 pt-5"
                                     onSubmit={(event) => {
                                         event.preventDefault();
 
-                                        orderForm.patch(`${endpoint}/order`, {
-                                            preserveScroll: true,
-                                        });
+                                        orderForm.patch(
+                                            `${endpoint}/order`,
+                                            {
+                                                preserveScroll: true,
+                                            },
+                                        );
                                     }}
                                 >
                                     <label
@@ -376,42 +533,59 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                         type="number"
                                         min="1"
                                         required
+                                        disabled={
+                                            orderForm.processing
+                                        }
                                         value={orderForm.data.order_id}
                                         onChange={(event) =>
                                             orderForm.setData(
                                                 'order_id',
-                                                event.target.value
+                                                event.target.value,
                                             )
                                         }
                                         className={inputClass}
                                     />
 
                                     <ErrorMessage
-                                        message={orderForm.errors.order_id}
+                                        message={
+                                            orderForm.errors.order_id
+                                        }
                                     />
 
                                     <button
                                         type="submit"
-                                        disabled={orderForm.processing}
+                                        disabled={
+                                            orderForm.processing
+                                        }
                                         className={buttonClass}
                                     >
-                                        Link order
+                                        {orderForm.processing
+                                            ? 'Linking...'
+                                            : 'Link order'}
                                     </button>
                                 </form>
                             )}
                         </Section>
 
-                        {/* Verification */}
+                        {/* VERIFICATION */}
                         <Section title="Withdrawal Verification">
-                            {isVerified ? (
+                            {isResolved ? (
+                                <p className="text-sm leading-7 text-[#746b61]">
+                                    This withdrawal has been resolved.
+                                    Verification is no longer available.
+                                </p>
+                            ) : isVerified ? (
                                 <div>
                                     <div className="flex items-center gap-2 text-sm text-emerald-800">
                                         <ShieldCheck size={20} />
+
                                         Verified by administrator
                                     </div>
 
                                     <p className="mt-3 text-sm text-[#746b61]">
-                                        {formatDate(withdrawal.verified_at)}
+                                        {formatDate(
+                                            withdrawal.verified_at,
+                                        )}
                                     </p>
                                 </div>
                             ) : (
@@ -419,9 +593,22 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                     onSubmit={(event) => {
                                         event.preventDefault();
 
-                                        verifyForm.patch(`${endpoint}/verify`, {
-                                            preserveScroll: true,
-                                        });
+                                        if (
+                                            !withdrawal.order
+                                            || !verifyForm.data.confirmed
+                                            || verifyForm.processing
+                                        ) {
+                                            return;
+                                        }
+
+                                        verifyForm.patch(
+                                            `${endpoint}/verify`,
+                                            {
+                                                preserveScroll: true,
+                                                onSuccess: () =>
+                                                    verifyForm.reset(),
+                                            },
+                                        );
                                     }}
                                 >
                                     <p className="text-sm leading-7 text-[#746b61]">
@@ -433,11 +620,16 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                     <label className="mt-5 flex items-start gap-3 text-sm leading-6">
                                         <input
                                             type="checkbox"
-                                            checked={verifyForm.data.confirmed}
+                                            checked={
+                                                verifyForm.data.confirmed
+                                            }
+                                            disabled={
+                                                verifyForm.processing
+                                            }
                                             onChange={(event) =>
                                                 verifyForm.setData(
                                                     'confirmed',
-                                                    event.target.checked
+                                                    event.target.checked,
                                                 )
                                             }
                                             className="mt-1 accent-[#70512f]"
@@ -447,7 +639,9 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                     </label>
 
                                     <ErrorMessage
-                                        message={verifyForm.errors.confirmed}
+                                        message={
+                                            verifyForm.errors.confirmed
+                                        }
                                     />
 
                                     <button
@@ -459,21 +653,50 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                         }
                                         className={buttonClass}
                                     >
-                                        Verify withdrawal
+                                        {verifyForm.processing
+                                            ? 'Verifying...'
+                                            : 'Verify withdrawal'}
                                     </button>
                                 </form>
                             )}
                         </Section>
 
-                        {/* Return management */}
+                        {/* RETURN MANAGEMENT */}
                         <Section title="Return Management">
+
+                            {isResolved && (
+                                <p className="mb-5 text-sm leading-7 text-[#746b61]">
+                                    Return management is unavailable
+                                    for resolved withdrawals.
+                                </p>
+                            )}
+
+                            {!isVerified && !isResolved && (
+                                <p className="mb-5 text-sm leading-7 text-amber-800">
+                                    Verify the withdrawal before
+                                    managing the return.
+                                </p>
+                            )}
+
                             <form
                                 onSubmit={(event) => {
                                     event.preventDefault();
 
-                                    statusForm.patch(`${endpoint}/status`, {
-                                        preserveScroll: true,
-                                    });
+                                    if (
+                                        !canManageReturn
+                                        || statusForm.processing
+                                        || statusForm.data.status
+                                        === withdrawal.status
+                                    ) {
+                                        return;
+                                    }
+
+                                    statusForm.patch(
+                                        `${endpoint}/status`,
+                                        {
+                                            preserveScroll: true,
+                                        },
+                                    );
                                 }}
                             >
                                 <label
@@ -486,17 +709,23 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                 <select
                                     id="withdrawal-status"
                                     value={statusForm.data.status}
-                                    disabled={!isVerified}
+                                    disabled={
+                                        !canManageReturn
+                                        || statusForm.processing
+                                    }
                                     onChange={(event) =>
                                         statusForm.setData(
                                             'status',
-                                            event.target.value as Status
+                                            event.target.value as Status,
                                         )
                                     }
                                     className={inputClass}
                                 >
                                     {availableStatuses.map((status) => (
-                                        <option key={status} value={status}>
+                                        <option
+                                            key={status}
+                                            value={status}
+                                        >
                                             {formatStatus(status)}
                                         </option>
                                     ))}
@@ -509,42 +738,69 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                 <button
                                     type="submit"
                                     disabled={
-                                        !isVerified
+                                        !canManageReturn
                                         || statusForm.processing
-                                        || statusForm.data.status === withdrawal.status
+                                        || statusForm.data.status
+                                        === withdrawal.status
                                     }
                                     className={buttonClass}
                                 >
-                                    Update status
+                                    {statusForm.processing
+                                        ? 'Updating...'
+                                        : 'Update status'}
                                 </button>
                             </form>
 
                             <div className="mt-6 space-y-4 border-t border-[#70512f]/15 pt-5">
                                 <Detail
+                                    label="Return required"
+                                    value={
+                                        withdrawal.order
+                                            ? requiresReturn
+                                                ? 'Yes'
+                                                : 'No'
+                                            : 'Unknown'
+                                    }
+                                />
+
+                                <Detail
                                     label="Return received"
                                     value={formatDate(
-                                        withdrawal.return_received_at
+                                        withdrawal.return_received_at,
                                     )}
                                 />
 
                                 <Detail
                                     label="Return evidence"
                                     value={formatDate(
-                                        withdrawal.return_evidence_received_at
+                                        withdrawal.return_evidence_received_at,
                                     )}
                                 />
                             </div>
 
-                            {isVerified && withdrawal.status !== 'closed' && (
+                            {canManageReturn && (
                                 <form
                                     className="mt-6 border-t border-[#70512f]/15 pt-5"
                                     onSubmit={(event) => {
                                         event.preventDefault();
 
-                                        evidenceForm.patch(`${endpoint}/evidence`, {
-                                            preserveScroll: true,
-                                            onSuccess: () => evidenceForm.reset(),
-                                        });
+                                        if (
+                                            evidenceForm.processing
+                                            || !evidenceForm.data
+                                                .evidence_notes.trim()
+                                        ) {
+                                            return;
+                                        }
+
+                                        evidenceForm.patch(
+                                            `${endpoint}/evidence`,
+                                            {
+                                                preserveScroll: true,
+
+                                                onSuccess: () =>
+                                                    evidenceForm.reset(),
+                                            },
+                                        );
                                     }}
                                 >
                                     <label
@@ -559,11 +815,16 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                         rows={3}
                                         required
                                         maxLength={2000}
-                                        value={evidenceForm.data.evidence_notes}
+                                        disabled={
+                                            evidenceForm.processing
+                                        }
+                                        value={
+                                            evidenceForm.data.evidence_notes
+                                        }
                                         onChange={(event) =>
                                             evidenceForm.setData(
                                                 'evidence_notes',
-                                                event.target.value
+                                                event.target.value,
                                             )
                                         }
                                         placeholder="Return tracking number or evidence..."
@@ -571,48 +832,91 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                     />
 
                                     <ErrorMessage
-                                        message={evidenceForm.errors.evidence_notes}
+                                        message={
+                                            evidenceForm.errors.evidence_notes
+                                        }
                                     />
 
                                     <button
                                         type="submit"
-                                        disabled={evidenceForm.processing}
+                                        disabled={
+                                            evidenceForm.processing
+                                            || !evidenceForm.data
+                                                .evidence_notes.trim()
+                                        }
                                         className={buttonClass}
                                     >
-                                        Register return evidence
+                                        {evidenceForm.processing
+                                            ? 'Registering...'
+                                            : 'Register return evidence'}
                                     </button>
                                 </form>
                             )}
                         </Section>
 
-                        {/* Refund information */}
+                        {/* REFUND INFORMATION */}
                         <Section title="Refund Information">
                             <div className="space-y-5">
                                 <Detail
                                     label="Original payment"
                                     value={
                                         withdrawal.order
-                                            ? formatPrice(withdrawal.order.total_price)
+                                            ? formatPrice(
+                                                withdrawal.order.total_price,
+                                            )
                                             : 'Unknown'
                                     }
                                 />
 
                                 <Detail
                                     label="Refunded for this withdrawal"
-                                    value={formatPrice(refundedAmount)}
+                                    value={formatPrice(
+                                        refundedAmount,
+                                    )}
                                 />
 
-                                {/* Create refund */}
+                                {isResolved && (
+                                    <div className="bg-[#eee7dc] p-4 text-sm leading-7 text-[#564b40]">
+                                        Refund creation is unavailable
+                                        because this withdrawal has
+                                        been resolved.
+
+                                        {withdrawal.duplicate_of && (
+                                            <Link
+                                                href={`/admin/withdrawals/${withdrawal.duplicate_of.id}`}
+                                                className="mt-3 block font-semibold text-[#70512f] underline underline-offset-4"
+                                            >
+                                                View original withdrawal
+                                                and refund information
+                                            </Link>
+                                        )}
+                                    </div>
+                                )}
+
+                                {/* CREATE REFUND */}
                                 {canIssueRefund && (
                                     <form
                                         className="border-t border-[#70512f]/15 pt-5"
                                         onSubmit={(event) => {
                                             event.preventDefault();
 
-                                            refundForm.post(`${endpoint}/refunds`, {
-                                                preserveScroll: true,
-                                                onSuccess: () => refundForm.reset(),
-                                            });
+                                            if (
+                                                !canIssueRefund
+                                                || refundForm.processing
+                                                || !refundForm.data.confirmed
+                                            ) {
+                                                return;
+                                            }
+
+                                            refundForm.post(
+                                                `${endpoint}/refunds`,
+                                                {
+                                                    preserveScroll: true,
+
+                                                    onSuccess: () =>
+                                                        refundForm.reset(),
+                                                },
+                                            );
                                         }}
                                     >
                                         <div className="bg-[#eee7dc] p-5">
@@ -622,13 +926,15 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
 
                                             <p className="mt-3 font-serif text-3xl text-[#25221f]">
                                                 {formatPrice(
-                                                    withdrawal.order?.total_price ?? 0
+                                                    withdrawal.order
+                                                        ?.total_price ?? 0,
                                                 )}
                                             </p>
 
                                             <p className="mt-3 text-sm leading-6 text-[#746b61]">
-                                                The refund will be issued through
-                                                the original payment method.
+                                                The refund will be issued
+                                                through the original
+                                                payment method.
                                             </p>
                                         </div>
 
@@ -638,35 +944,46 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                             </p>
 
                                             <p className="mt-2 text-xs leading-6 text-amber-800">
-                                                Live refunds are currently disabled.
+                                                Live refunds are currently
+                                                disabled.
                                             </p>
                                         </div>
 
                                         <label className="mt-6 flex items-start gap-3">
                                             <input
                                                 type="checkbox"
-                                                checked={refundForm.data.confirmed}
+                                                checked={
+                                                    refundForm.data.confirmed
+                                                }
+                                                disabled={
+                                                    refundForm.processing
+                                                }
                                                 onChange={(event) =>
                                                     refundForm.setData(
                                                         'confirmed',
-                                                        event.target.checked
+                                                        event.target.checked,
                                                     )
                                                 }
                                                 className="mt-1 h-4 w-4 accent-[#70512f]"
                                             />
 
                                             <span className="text-sm leading-6">
-                        I confirm that I want to issue
-                        a full refund for this order.
-                    </span>
+                                                I confirm that I want to
+                                                issue a full refund
+                                                for this order.
+                                            </span>
                                         </label>
 
                                         <ErrorMessage
-                                            message={refundForm.errors.confirmed}
+                                            message={
+                                                refundForm.errors.confirmed
+                                            }
                                         />
 
                                         <ErrorMessage
-                                            message={refundForm.errors.refund}
+                                            message={
+                                                refundForm.errors.refund
+                                            }
                                         />
 
                                         <button
@@ -684,7 +1001,7 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                     </form>
                                 )}
 
-                                {/* Refund history */}
+                                {/* REFUND HISTORY */}
                                 {withdrawal.refunds.length > 0 && (
                                     <div className="space-y-4 border-t border-[#70512f]/15 pt-5">
                                         <h3 className="font-serif text-xl">
@@ -698,12 +1015,16 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                             >
                                                 <Detail
                                                     label="Amount"
-                                                    value={formatPrice(refund.amount)}
+                                                    value={formatPrice(
+                                                        refund.amount,
+                                                    )}
                                                 />
 
                                                 <Detail
                                                     label="Status"
-                                                    value={formatStatus(refund.status)}
+                                                    value={formatStatus(
+                                                        refund.status,
+                                                    )}
                                                 />
 
                                                 <Detail
@@ -716,34 +1037,47 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
 
                                                 <Detail
                                                     label="Created"
-                                                    value={formatDate(refund.created_at)}
+                                                    value={formatDate(
+                                                        refund.created_at,
+                                                    )}
                                                 />
 
                                                 <Detail
                                                     label="Refund confirmed"
-                                                    value={formatDate(refund.refunded_at)}
+                                                    value={formatDate(
+                                                        refund.refunded_at,
+                                                    )}
                                                 />
 
-                                                {refund.status === 'uncertain' && (
-                                                    <p
-                                                        role="alert"
-                                                        className="bg-amber-50 p-3 text-sm leading-6 text-amber-800"
-                                                    >
-                                                        The refund result is uncertain.
-                                                        Synchronize with Mollie and review
-                                                        the payment in your Mollie dashboard.
-                                                        Do not issue another refund.
-                                                    </p>
-                                                )}
+                                                {refund.status ===
+                                                    'uncertain' && (
+                                                        <p
+                                                            role="alert"
+                                                            className="bg-amber-50 p-3 text-sm leading-6 text-amber-800"
+                                                        >
+                                                            The refund result
+                                                            is uncertain.
+                                                            Synchronize with
+                                                            Mollie and review
+                                                            the payment in your
+                                                            Mollie dashboard.
+                                                            Do not issue
+                                                            another refund.
+                                                        </p>
+                                                    )}
 
-                                                {refund.status === 'refunded' ? (
+                                                {refund.status ===
+                                                'refunded' ? (
                                                     <p className="text-sm font-medium text-emerald-800">
-                                                        Refund completed successfully.
+                                                        Refund completed
+                                                        successfully.
                                                     </p>
                                                 ) : (
                                                     <button
                                                         type="button"
-                                                        disabled={syncRefundForm.processing}
+                                                        disabled={
+                                                            syncRefundForm.processing
+                                                        }
                                                         onClick={() =>
                                                             syncRefundForm.patch(
                                                                 `${endpoint}/refunds/${refund.id}/sync`,
@@ -763,19 +1097,39 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                         ))}
                                     </div>
                                 )}
+
+                                {!canIssueRefund
+                                    && !isResolved
+                                    && withdrawal.refunds.length === 0 && (
+                                        <p className="text-sm leading-7 text-[#746b61]">
+                                            {isClosed
+                                                ? 'No refund has been recorded for this withdrawal.'
+                                                : 'Complete the required verification and return management steps before issuing a refund.'}
+                                        </p>
+                                    )}
                             </div>
                         </Section>
 
-                        {/* Admin notes */}
+                        {/* WITHDRAWAL RESOLUTION */}
+                        <WithdrawalResolution
+                            key={withdrawal.id}
+                            withdrawal={withdrawal}
+                            candidates={duplicate_candidates}
+                            canResolve={can_resolve}
+                        />
+
+                        {/* INTERNAL NOTES */}
                         <Section title="Internal Notes">
                             <form
-                                key={withdrawal.admin_notes ?? ''}
                                 onSubmit={(event) => {
                                     event.preventDefault();
 
-                                    notesForm.patch(`${endpoint}/notes`, {
-                                        preserveScroll: true,
-                                    });
+                                    notesForm.patch(
+                                        `${endpoint}/notes`,
+                                        {
+                                            preserveScroll: true,
+                                        },
+                                    );
                                 }}
                             >
                                 <p className="text-sm text-[#746b61]">
@@ -786,26 +1140,37 @@ export default function WithdrawalShow({withdrawal,}: { withdrawal: Withdrawal; 
                                     aria-label="Internal notes"
                                     rows={6}
                                     maxLength={10000}
-                                    value={notesForm.data.admin_notes}
+                                    disabled={
+                                        notesForm.processing
+                                    }
+                                    value={
+                                        notesForm.data.admin_notes
+                                    }
                                     onChange={(event) =>
                                         notesForm.setData(
                                             'admin_notes',
-                                            event.target.value
+                                            event.target.value,
                                         )
                                     }
                                     className={inputClass}
                                 />
 
                                 <ErrorMessage
-                                    message={notesForm.errors.admin_notes}
+                                    message={
+                                        notesForm.errors.admin_notes
+                                    }
                                 />
 
                                 <button
                                     type="submit"
-                                    disabled={notesForm.processing}
+                                    disabled={
+                                        notesForm.processing
+                                    }
                                     className={buttonClass}
                                 >
-                                    Save notes
+                                    {notesForm.processing
+                                        ? 'Saving...'
+                                        : 'Save notes'}
                                 </button>
                             </form>
                         </Section>

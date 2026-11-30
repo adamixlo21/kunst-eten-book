@@ -18,7 +18,12 @@ class WithdrawalController extends Controller
     public function index(Request $request): Response
     {
         $filters = $request->validate([
-            'search' => ['nullable', 'string', 'max:255'],
+            'search' => [
+                'nullable',
+                'string',
+                'max:255',
+            ],
+
             'status' => [
                 'nullable',
                 Rule::in([
@@ -27,6 +32,8 @@ class WithdrawalController extends Controller
                     'return_received',
                     'refund_pending',
                     'closed',
+                    'duplicate',
+                    'invalid',
                 ]),
             ],
         ]);
@@ -59,20 +66,65 @@ class WithdrawalController extends Controller
 
         return Inertia::render('admin/withdrawals/index', [
             'withdrawals' => $withdrawals,
+
             'filters' => [
                 'search' => $search,
                 'status' => $status,
             ],
+
             'stats' => $stats,
         ]);
     }
 
+    /**
+     * Display withdrawal details.
+     */
     public function show(Withdrawal $withdrawal): Response
     {
-        $withdrawal->load(['order', 'refunds']);
+        $withdrawal->load([
+            'order',
+            'refunds',
+            'duplicateOf:id,reference,status',
+            'resolvedBy:id,name',
+        ]);
+
+        $duplicateCandidates = [];
+
+        if ($withdrawal->order_id) {
+            $duplicateCandidates = Withdrawal::query()
+                ->where('order_id', $withdrawal->order_id)
+                ->where('id', '!=', $withdrawal->id)
+                ->whereNotNull('verified_at')
+                ->whereRaw('LOWER(email) = ?', [
+                    strtolower(trim($withdrawal->email)),
+                ])
+                ->whereNotIn(
+                    'status',
+                    Withdrawal::RESOLVED_STATUSES
+                )
+                ->get([
+                    'id',
+                    'reference',
+                    'status',
+                ]);
+        }
 
         return Inertia::render('admin/withdrawals/show', [
-            'withdrawal' => $withdrawal,
+            'withdrawal' => [
+                ...$withdrawal->toArray(),
+
+                'resolved_by' => $withdrawal->resolvedBy ? [
+                    'id' => $withdrawal->resolvedBy->id,
+                    'name' => $withdrawal->resolvedBy->name,
+                ] : null,
+            ],
+
+            'duplicate_candidates' => $duplicateCandidates,
+
+            'can_resolve' =>
+                $withdrawal->status === 'submitted'
+                && !$withdrawal->verified_at
+                && $withdrawal->refunds->isEmpty(),
         ]);
     }
 
@@ -95,7 +147,10 @@ class WithdrawalController extends Controller
             ]
         );
 
-        DB::transaction(function () use ($withdrawal, $validated) {
+        DB::transaction(function () use (
+            $withdrawal,
+            $validated
+        ) {
             $order = Order::query()
                 ->whereKey($validated['order_id'])
                 ->lockForUpdate()
@@ -107,12 +162,25 @@ class WithdrawalController extends Controller
                 ->firstOrFail();
 
             if (
+                $notice->order_id
+                && (int) $notice->order_id !== (int) $order->id
+            ) {
+                $this->validationError($withdrawal, [
+                    'order_id' =>
+                        'This notice is already associated '
+                        .'with another order.',
+                ]);
+            }
+
+            if (
                 $notice->verified_at
                 || $notice->status !== 'submitted'
+                || $notice->isResolved()
                 || $notice->refunds()->exists()
             ) {
                 $this->validationError($withdrawal, [
-                    'order_id' => 'This withdrawal cannot be reassigned.',
+                    'order_id' =>
+                        'This withdrawal cannot be reassigned.',
                 ]);
             }
 
@@ -139,7 +207,10 @@ class WithdrawalController extends Controller
             $request,
             $withdrawal,
             [
-                'confirmed' => ['required', 'accepted'],
+                'confirmed' => [
+                    'required',
+                    'accepted',
+                ],
             ]
         );
 
@@ -147,7 +218,8 @@ class WithdrawalController extends Controller
 
         if (!$orderId) {
             $this->validationError($withdrawal, [
-                'confirmed' => 'Link an order before verification.',
+                'confirmed' =>
+                    'Link an order before verification.',
             ]);
         }
 
@@ -166,16 +238,28 @@ class WithdrawalController extends Controller
                 ->lockForUpdate()
                 ->firstOrFail();
 
+            if ($notice->isResolved()) {
+                $this->validationError($withdrawal, [
+                    'confirmed' =>
+                        'This withdrawal has already been resolved.',
+                ]);
+            }
+
+            if ((int) $notice->order_id !== (int) $order->id) {
+                $this->validationError($withdrawal, [
+                    'confirmed' =>
+                        'Review the associated order again.',
+                ]);
+            }
+
             if ($notice->verified_at) {
                 return;
             }
 
-            if (
-                (int) $notice->order_id !== (int) $order->id
-                || $notice->status !== 'submitted'
-            ) {
+            if ($notice->status !== 'submitted') {
                 $this->validationError($withdrawal, [
-                    'confirmed' => 'Review the associated order again.',
+                    'confirmed' =>
+                        'This withdrawal cannot be verified.',
                 ]);
             }
 
@@ -183,12 +267,17 @@ class WithdrawalController extends Controller
                 ->where('order_id', $order->id)
                 ->where('id', '!=', $notice->id)
                 ->whereNotNull('verified_at')
+                ->whereNotIn(
+                    'status',
+                    Withdrawal::RESOLVED_STATUSES
+                )
                 ->exists();
 
             if ($duplicate) {
                 $this->validationError($withdrawal, [
                     'confirmed' =>
-                        'Another verified withdrawal exists for this order. Review the original notice.',
+                        'Another verified withdrawal exists '
+                        .'for this order. Review the original notice.',
                 ]);
             }
 
@@ -230,7 +319,8 @@ class WithdrawalController extends Controller
 
         if (!$orderId) {
             $this->validationError($withdrawal, [
-                'status' => 'An associated order is required.',
+                'status' =>
+                    'An associated order is required.',
             ]);
         }
 
@@ -249,12 +339,20 @@ class WithdrawalController extends Controller
                 ->lockForUpdate()
                 ->firstOrFail();
 
+            if ($notice->isResolved()) {
+                $this->validationError($withdrawal, [
+                    'status' =>
+                        'Resolved withdrawals cannot be updated.',
+                ]);
+            }
+
             if (
                 !$notice->verified_at
                 || (int) $notice->order_id !== (int) $order->id
             ) {
                 $this->validationError($withdrawal, [
-                    'status' => 'Verify the associated order first.',
+                    'status' =>
+                        'Verify the associated order first.',
                 ]);
             }
 
@@ -283,6 +381,10 @@ class WithdrawalController extends Controller
                 'refund_pending' => [],
 
                 'closed' => [],
+
+                'duplicate' => [],
+
+                'invalid' => [],
             ];
 
             if (!in_array(
@@ -291,7 +393,8 @@ class WithdrawalController extends Controller
                 true
             )) {
                 $this->validationError($withdrawal, [
-                    'status' => 'This status change is not allowed.',
+                    'status' =>
+                        'This status change is not allowed.',
                 ]);
             }
 
@@ -322,12 +425,14 @@ class WithdrawalController extends Controller
                 ) {
                     $this->validationError($withdrawal, [
                         'status' =>
-                            'Register the return or evidence of return first.',
+                            'Register the return or evidence '
+                            .'of return first.',
                     ]);
                 }
             }
 
             $notice->status = $newStatus;
+
             $notice->save();
         });
 
@@ -356,7 +461,10 @@ class WithdrawalController extends Controller
             ]
         );
 
-        DB::transaction(function () use ($withdrawal, $validated) {
+        DB::transaction(function () use (
+            $withdrawal,
+            $validated
+        ) {
             $notice = Withdrawal::query()
                 ->whereKey($withdrawal->id)
                 ->lockForUpdate()
@@ -365,6 +473,7 @@ class WithdrawalController extends Controller
             if (
                 !$notice->verified_at
                 || $notice->status === 'closed'
+                || $notice->isResolved()
             ) {
                 $this->validationError($withdrawal, [
                     'evidence_notes' =>
@@ -388,6 +497,7 @@ class WithdrawalController extends Controller
             }
 
             $notice->admin_notes = $notes;
+
             $notice->save();
         });
 
@@ -416,13 +526,182 @@ class WithdrawalController extends Controller
             ]
         );
 
-        $withdrawal->update([
-            'admin_notes' => $validated['admin_notes'] ?? null,
-        ]);
+        DB::transaction(function () use (
+            $withdrawal,
+            $validated
+        ) {
+            $notice = Withdrawal::query()
+                ->whereKey($withdrawal->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $notice->update([
+                'admin_notes' =>
+                    $validated['admin_notes'] ?? null,
+            ]);
+        });
 
         return $this->redirectToWithdrawal(
             $withdrawal,
             'Internal notes saved.'
+        );
+    }
+
+    /**
+     * Resolve an unverified duplicate or invalid notice.
+     *
+     * Preserve the original customer notice.
+     */
+    public function resolve(
+        Request $request,
+        Withdrawal $withdrawal
+    ) {
+        $validated = $this->validateWithdrawalRequest(
+            $request,
+            $withdrawal,
+            [
+                'resolution' => [
+                    'required',
+                    Rule::in([
+                        'duplicate',
+                        'invalid',
+                    ]),
+                ],
+
+                'resolution_reason' => [
+                    'required',
+                    'string',
+                    'min:10',
+                    'max:2000',
+                ],
+
+                'duplicate_of_id' => [
+                    'nullable',
+                    'required_if:resolution,duplicate',
+                    'integer',
+                    'exists:withdrawals,id',
+                ],
+
+                'confirmed' => [
+                    'required',
+                    'accepted',
+                ],
+            ]
+        );
+
+        $orderId = $withdrawal->order_id;
+
+        DB::transaction(function () use (
+            $request,
+            $withdrawal,
+            $validated,
+            $orderId
+        ) {
+            // Lock the order before the withdrawal.
+            // This follows the same locking order used
+            // by fulfillment and refund management.
+            if ($orderId) {
+                Order::query()
+                    ->whereKey($orderId)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+            }
+
+            $notice = Withdrawal::query()
+                ->whereKey($withdrawal->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if (
+                (string) $notice->order_id
+                !== (string) $orderId
+            ) {
+                $this->validationError($withdrawal, [
+                    'resolution' =>
+                        'The associated order has changed. '
+                        .'Reload the page and review the notice.',
+                ]);
+            }
+
+            // Verified withdrawals and withdrawals with
+            // refund history must not be resolved here.
+            if (
+                $notice->status !== 'submitted'
+                || $notice->verified_at
+                || $notice->refunds()->exists()
+                || $notice->isResolved()
+            ) {
+                $this->validationError($withdrawal, [
+                    'resolution' =>
+                        'This withdrawal cannot be resolved '
+                        .'as duplicate or invalid.',
+                ]);
+            }
+
+            $original = null;
+
+            if ($validated['resolution'] === 'duplicate') {
+                if (!$notice->order_id) {
+                    $this->validationError($withdrawal, [
+                        'duplicate_of_id' =>
+                            'Associate an order before resolving '
+                            .'a duplicate notice.',
+                    ]);
+                }
+
+                $original = Withdrawal::query()
+                    ->whereKey($validated['duplicate_of_id'])
+                    ->where('order_id', $notice->order_id)
+                    ->where('id', '!=', $notice->id)
+                    ->whereRaw('LOWER(email) = ?', [
+                        strtolower(trim($notice->email)),
+                    ])
+                    ->whereNotNull('verified_at')
+                    ->whereNotIn(
+                        'status',
+                        Withdrawal::RESOLVED_STATUSES
+                    )
+                    ->lockForUpdate()
+                    ->first();
+
+                if (!$original) {
+                    $this->validationError($withdrawal, [
+                        'duplicate_of_id' =>
+                            'Select an existing verified withdrawal '
+                            .'for the same order and customer.',
+                    ]);
+                }
+            }
+
+            $reason = trim(
+                $validated['resolution_reason']
+            );
+
+            if (mb_strlen($reason) < 10) {
+                $this->validationError($withdrawal, [
+                    'resolution_reason' =>
+                        'Please provide a meaningful reason.',
+                ]);
+            }
+
+            $notice->update([
+                'status' => $validated['resolution'],
+
+                'duplicate_of_id' => $original?->id,
+
+                'resolution_reason' => $reason,
+
+                'resolved_at' => now(),
+
+                'resolved_by' => $request->user()->id,
+            ]);
+        });
+
+        return $this->redirectToWithdrawal(
+            $withdrawal,
+            $validated['resolution'] === 'duplicate'
+                ? 'Withdrawal marked as duplicate.'
+                : 'Withdrawal marked as invalid.'
         );
     }
 
