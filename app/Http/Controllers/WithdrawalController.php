@@ -30,7 +30,8 @@ class WithdrawalController extends Controller
         $orderId = $request->query('order');
 
         if (
-            $email
+            is_string($email)
+            && $email !== ''
             && $expiresAt > now()->timestamp
             && is_string($orderId)
             && ctype_digit($orderId)
@@ -51,7 +52,8 @@ class WithdrawalController extends Controller
             'order' => $order,
         ])
             ->toResponse($request)
-            ->header('Cache-Control', 'no-store, private');
+            ->header('Cache-Control', 'no-store, private')
+            ->header('Referrer-Policy', 'no-referrer');
     }
 
     public function store(Request $request)
@@ -62,21 +64,25 @@ class WithdrawalController extends Controller
                 'string',
                 'max:100',
             ],
+
             'name' => [
                 'required',
                 'string',
                 'max:255',
             ],
+
             'email' => [
                 'required',
                 'email',
                 'max:255',
             ],
+
             'reason' => [
                 'nullable',
                 'string',
                 'max:2000',
             ],
+
             'confirmed' => [
                 'required',
                 'accepted',
@@ -96,7 +102,8 @@ class WithdrawalController extends Controller
 
         // Normalize numeric order references.
         if (ctype_digit($orderNumber)) {
-            $orderNumber = ltrim($orderNumber, '0') ?: '0';
+            $orderNumber =
+                ltrim($orderNumber, '0') ?: '0';
         }
 
         $result = DB::transaction(function () use (
@@ -116,11 +123,24 @@ class WithdrawalController extends Controller
                     ->first();
             }
 
-            // Check whether a withdrawal already exists.
+            // Check whether a legitimate or unresolved
+            // withdrawal already exists.
             if ($order) {
                 $existingWithdrawal = Withdrawal::query()
                     ->where('order_id', $order->id)
                     ->whereRaw('LOWER(email) = ?', [$email])
+
+                    // Ignore resolved duplicate and invalid notices.
+                    ->whereNotIn(
+                        'status',
+                        Withdrawal::RESOLVED_STATUSES
+                    )
+
+                    // Prefer the original verified withdrawal.
+                    ->orderByRaw(
+                        'CASE WHEN verified_at IS NOT NULL THEN 0 ELSE 1 END'
+                    )
+
                     ->oldest('submitted_at')
                     ->oldest('id')
                     ->first();
@@ -133,7 +153,10 @@ class WithdrawalController extends Controller
                 }
             }
 
-            // Preserve unmatched notices for manual review.
+            // Create a new notice.
+            //
+            // Unmatched notices are preserved
+            // for manual administrator review.
             $withdrawal = Withdrawal::create([
                 'order_id' => $order?->id,
 
@@ -142,11 +165,18 @@ class WithdrawalController extends Controller
                     ),
 
                 'order_number' => $orderNumber,
+
                 'name' => $validated['name'],
+
                 'email' => $email,
+
                 'quantity' => $order?->quantity,
-                'reason' => $validated['reason'] ?? null,
+
+                'reason' =>
+                    $validated['reason'] ?? null,
+
                 'status' => 'submitted',
+
                 'submitted_at' => now(),
             ]);
 
@@ -163,6 +193,7 @@ class WithdrawalController extends Controller
         if (!$result['created']) {
             return redirect()
                 ->route('withdrawal.confirmation')
+                ->with('withdrawal_reference', null)
                 ->with('withdrawal_duplicate', true);
         }
 
@@ -212,7 +243,8 @@ class WithdrawalController extends Controller
             'duplicate' => $duplicate,
         ])
             ->toResponse($request)
-            ->header('Cache-Control', 'no-store, private');
+            ->header('Cache-Control', 'no-store, private')
+            ->header('Referrer-Policy', 'no-referrer');
     }
 
     public function form()

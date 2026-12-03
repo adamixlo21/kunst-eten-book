@@ -8,68 +8,157 @@ use App\Models\Refund;
 use App\Models\Withdrawal;
 use App\Services\MollieRefundService;
 use App\Services\RefundSynchronizationService;
+use BackedEnum;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use RuntimeException;
 use Throwable;
 
 class RefundController extends Controller
 {
-    /**
-     * Create a full refund for a verified withdrawal.
-     */
     public function store(
         Request $request,
         Withdrawal $withdrawal,
         MollieRefundService $service,
         RefundSynchronizationService $synchronization
     ) {
-        // Validate administrator confirmation.
+        $redirect = route(
+            'admin.withdrawals.show',
+            $withdrawal
+        );
+
         try {
             Validator::make($request->all(), [
                 'confirmed' => ['required', 'accepted'],
+                'retry_confirmed' => ['sometimes', 'boolean'],
             ])->validate();
 
-        } catch (ValidationException $exception) {
-            throw $exception->redirectTo(
-                route('admin.withdrawals.show', $withdrawal)
+            if (!$withdrawal->order_id) {
+                throw ValidationException::withMessages([
+                    'refund' =>
+                        'No associated order was found.',
+                ]);
+            }
+
+            $order = Order::findOrFail(
+                $withdrawal->order_id
             );
-        }
 
-        // Check the associated order.
-        if (!$withdrawal->order_id) {
-            throw ValidationException::withMessages([
-                'refund' => 'No associated order was found.',
-            ])->redirectTo(
-                route('admin.withdrawals.show', $withdrawal)
-            );
-        }
+            if (
+                !$withdrawal->verified_at
+                || $withdrawal->status !== 'refund_pending'
+                || $order->status !== 'paid'
+            ) {
+                throw ValidationException::withMessages([
+                    'refund' =>
+                        'The withdrawal is not ready for a refund.',
+                ]);
+            }
 
-        $order = Order::findOrFail($withdrawal->order_id);
+            $previousRefunds = Refund::query()
+                ->where('order_id', $order->id)
+                ->orderBy('id')
+                ->get();
 
-        // Validate the original Mollie payment.
-        try {
-            $service->validatePayment($order);
+            // Block active, uncertain and completed refunds.
+            foreach ($previousRefunds as $previousRefund) {
+                if ($previousRefund->blocksNewRefund()) {
+                    throw ValidationException::withMessages([
+                        'refund' =>
+                            'An existing refund blocks another refund attempt. Synchronize it with Mollie first.',
+                    ]);
+                }
+            }
 
-        } catch (Throwable $exception) {
-            report($exception);
+            $isRetry = $previousRefunds->isNotEmpty();
 
-            throw ValidationException::withMessages([
-                'refund' =>
-                    'The original payment could not be validated. Check Mollie and confirm that test mode is enabled.',
-            ])->redirectTo(
-                route('admin.withdrawals.show', $withdrawal)
-            );
-        }
+            // Retrying requires separate authorization.
+            if (
+                $isRetry
+                && !$request->boolean('retry_confirmed')
+            ) {
+                throw ValidationException::withMessages([
+                    'retry_confirmed' =>
+                        'Confirm that you have reviewed the previous refund attempts.',
+                ]);
+            }
 
-        // Reserve the refund locally before contacting Mollie.
-        try {
+            // Validate the payment and previous attempts
+            // before reserving another refund.
+            try {
+                $service->validatePayment($order);
+
+                foreach (
+                    $previousRefunds as $previousRefund
+                ) {
+                    $remoteRefund = $service->findRefund(
+                        $previousRefund
+                    );
+
+                    if (!$remoteRefund) {
+                        throw new RuntimeException(
+                            'A previous refund could not be located in Mollie.'
+                        );
+                    }
+
+                    $remoteStatus =
+                        $remoteRefund->status instanceof BackedEnum
+                            ? $remoteRefund->status->value
+                            : $remoteRefund->status;
+
+                    // Never authorize a retry if Mollie
+                    // reports a non-retryable status.
+                    if (
+                        !in_array(
+                            $remoteStatus,
+                            Refund::RETRYABLE_STATUSES,
+                            true
+                        )
+                        || $remoteStatus
+                        !== $previousRefund->status
+                    ) {
+                        throw new RuntimeException(
+                            'A previous refund status requires reconciliation.'
+                        );
+                    }
+
+                    // Validate ID, payment, amount, mode
+                    // and metadata using the shared service.
+                    $synchronization->applyRemoteRefund(
+                        $previousRefund,
+                        $remoteRefund
+                    );
+                }
+
+            } catch (Throwable $exception) {
+                report($exception);
+
+                throw ValidationException::withMessages([
+                    'refund' =>
+                        'The payment or previous refund attempts could not be verified. Review Mollie before continuing.',
+                ]);
+            }
+
+            // Remember exactly which previous attempts
+            // were checked before the database transaction.
+            $verifiedAttempts = $previousRefunds
+                ->map(fn (Refund $refund) => [
+                    'id' => $refund->id,
+                    'status' => $refund->status,
+                    'reference' => $refund->reference,
+                    'mollie_refund_id' =>
+                        $refund->mollie_refund_id,
+                ])
+                ->all();
+
             $refund = DB::transaction(function () use (
                 $withdrawal,
-                $order
+                $order,
+                $verifiedAttempts
             ) {
                 $lockedOrder = Order::query()
                     ->whereKey($order->id)
@@ -81,9 +170,10 @@ class RefundController extends Controller
                     ->lockForUpdate()
                     ->firstOrFail();
 
-                // Validate withdrawal.
+                // Recheck the withdrawal inside the lock.
                 if (
-                    (int) $notice->order_id !== (int) $lockedOrder->id
+                    (int) $notice->order_id
+                    !== (int) $lockedOrder->id
                     || !$notice->verified_at
                     || $notice->status !== 'refund_pending'
                 ) {
@@ -93,19 +183,23 @@ class RefundController extends Controller
                     ]);
                 }
 
-                // Validate order payment.
+                // Recheck payment information.
                 if (
                     $lockedOrder->status !== 'paid'
                     || !$lockedOrder->mollie_payment_id
                     || $lockedOrder->total_price <= 0
+                    || $lockedOrder->mollie_payment_id
+                    !== $order->mollie_payment_id
+                    || $lockedOrder->total_price
+                    !== $order->total_price
                 ) {
                     throw ValidationException::withMessages([
                         'refund' =>
-                            'The order does not have a valid payment.',
+                            'The payment information has changed or is invalid.',
                     ]);
                 }
 
-                // Only full-order refunds are currently supported.
+                // Only full-order refunds are supported.
                 if (
                     (int) $notice->quantity
                     !== (int) $lockedOrder->quantity
@@ -116,7 +210,6 @@ class RefundController extends Controller
                     ]);
                 }
 
-                // Determine whether the product must be returned.
                 $requiresReturn =
                     $lockedOrder->shipped_at !== null
                     || in_array(
@@ -136,46 +229,73 @@ class RefundController extends Controller
                     ]);
                 }
 
-                // Prevent duplicate refunds.
-                $existingRefund = Refund::query()
+                // Recheck all refund attempts after
+                // acquiring the order lock.
+                $currentRefunds = Refund::query()
                     ->where('order_id', $lockedOrder->id)
-                    ->whereNotIn('status', [
-                        'failed',
-                        'canceled',
-                    ])
-                    ->exists();
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
 
-                if ($existingRefund) {
+                foreach ($currentRefunds as $existingRefund) {
+                    if ($existingRefund->blocksNewRefund()) {
+                        throw ValidationException::withMessages([
+                            'refund' =>
+                                'A refund already exists for this order.',
+                        ]);
+                    }
+                }
+
+                $currentAttempts = $currentRefunds
+                    ->map(fn (Refund $refund) => [
+                        'id' => $refund->id,
+                        'status' => $refund->status,
+                        'reference' => $refund->reference,
+                        'mollie_refund_id' =>
+                            $refund->mollie_refund_id,
+                    ])
+                    ->all();
+
+                // Reject requests if another administrator
+                // changed the refund history during verification.
+                if ($currentAttempts !== $verifiedAttempts) {
                     throw ValidationException::withMessages([
                         'refund' =>
-                            'A refund already exists for this order.',
+                            'The refund history has changed. Refresh the page and review the refund attempts again.',
                     ]);
                 }
 
-                // Create the local refund record.
+                // Every authorized attempt receives
+                // its own persistent UUID.
                 return Refund::create([
                     'order_id' => $lockedOrder->id,
+
                     'withdrawal_id' => $notice->id,
+
                     'reference' => (string) Str::uuid(),
+
                     'amount' => $lockedOrder->total_price,
+
                     'currency' => 'EUR',
+
                     'status' => 'submitting',
+
                     'description' =>
-                        'Withdrawal refund - Order #' . $lockedOrder->id,
+                        'Withdrawal refund - Order #'
+                        . $lockedOrder->id,
                 ]);
             });
 
         } catch (ValidationException $exception) {
-            throw $exception->redirectTo(
-                route('admin.withdrawals.show', $withdrawal)
-            );
+            throw $exception->redirectTo($redirect);
         }
 
-        // Submit the refund to Mollie.
+        // Submit the reserved refund to Mollie.
         try {
-            $remoteRefund = $service->createRefund($refund);
+            $remoteRefund = $service->createRefund(
+                $refund
+            );
 
-            // Use the shared synchronization service.
             $synchronization->applyRemoteRefund(
                 $refund,
                 $remoteRefund
@@ -191,51 +311,84 @@ class RefundController extends Controller
                     'status' => 'uncertain',
                 ]);
 
-            Log::error('Mollie refund requires reconciliation', [
-                'refund_id' => $refund->id,
-                'order_id' => $refund->order_id,
-                'error' => $exception->getMessage(),
-            ]);
+            Log::error(
+                'Mollie refund requires reconciliation',
+                [
+                    'refund_id' => $refund->id,
+                    'order_id' => $refund->order_id,
+                    'reference' => $refund->reference,
+                    'error' => $exception->getMessage(),
+                ]
+            );
 
             return redirect()
-                ->route('admin.withdrawals.show', $withdrawal)
+                ->route(
+                    'admin.withdrawals.show',
+                    $withdrawal
+                )
                 ->with(
                     'error',
-                    'The refund result is uncertain. Check the Mollie dashboard and synchronize the refund before attempting another refund.'
+                    'The refund result is uncertain. Synchronize with Mollie before attempting another refund.'
+                );
+        }
+
+        $refund->refresh();
+
+        // Handle immediately failed or canceled results.
+        if ($refund->isRetryable()) {
+            return redirect()
+                ->route(
+                    'admin.withdrawals.show',
+                    $withdrawal
+                )
+                ->with(
+                    'error',
+                    'Mollie reported that the refund '
+                    . $refund->status
+                    . '. Review the attempt before retrying.'
                 );
         }
 
         return redirect()
-            ->route('admin.withdrawals.show', $withdrawal)
+            ->route(
+                'admin.withdrawals.show',
+                $withdrawal
+            )
             ->with(
                 'success',
-                'Refund submitted successfully. Current status: '
-                . $refund->fresh()->status
+                ($isRetry
+                    ? 'New refund attempt submitted.'
+                    : 'Refund submitted successfully.')
+                . ' Current status: '
+                . $refund->status
             );
     }
 
-    /**
-     * Manually synchronize an existing refund with Mollie.
-     */
     public function synchronize(
         Withdrawal $withdrawal,
         Refund $refund,
         RefundSynchronizationService $synchronization
     ) {
-        // Ensure the refund belongs to the withdrawal and order.
+        // Ensure the refund belongs to this withdrawal.
         abort_unless(
-            (int) $refund->withdrawal_id === (int) $withdrawal->id
-            && (int) $refund->order_id === (int) $withdrawal->order_id,
+            (int) $refund->withdrawal_id
+            === (int) $withdrawal->id
+            && (int) $refund->order_id
+            === (int) $withdrawal->order_id,
             404
         );
 
         try {
-            // Retrieve and synchronize the existing refund.
-            $found = $synchronization->synchronize($refund);
+            $found = $synchronization->synchronize(
+                $refund
+            );
 
             if (!$found) {
                 return redirect()
-                    ->route('admin.withdrawals.show', $withdrawal)
+                    ->route(
+                        'admin.withdrawals.show',
+                        $withdrawal
+                    )
                     ->with(
                         'error',
                         'No matching Mollie refund was found. Review the Mollie dashboard. Do not retry an uncertain refund.'
@@ -246,15 +399,21 @@ class RefundController extends Controller
             report($exception);
 
             return redirect()
-                ->route('admin.withdrawals.show', $withdrawal)
+                ->route(
+                    'admin.withdrawals.show',
+                    $withdrawal
+                )
                 ->with(
                     'error',
-                    'The refund status could not be synchronized.'
+                    'The refund could not be synchronized. Manual review may be required.'
                 );
         }
 
         return redirect()
-            ->route('admin.withdrawals.show', $withdrawal)
+            ->route(
+                'admin.withdrawals.show',
+                $withdrawal
+            )
             ->with(
                 'success',
                 'Refund status synchronized. Current status: '

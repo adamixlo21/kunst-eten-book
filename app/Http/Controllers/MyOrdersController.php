@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Order;
+use App\Models\Withdrawal;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 use Inertia\Inertia;
@@ -16,7 +17,8 @@ class MyOrdersController extends Controller
         if (!$email) {
             return Inertia::render('orders/access')
                 ->toResponse($request)
-                ->header('Cache-Control', 'no-store, private');
+                ->header('Cache-Control', 'no-store, private')
+                ->header('Referrer-Policy', 'no-referrer');
         }
 
         $orders = Order::query()
@@ -35,11 +37,18 @@ class MyOrdersController extends Controller
             ->map(function (Order $order) {
                 return [
                     'id' => $order->id,
+
                     'quantity' => $order->quantity,
+
                     'total_price' => $order->total_price,
+
                     'status' => $order->status,
-                    'fulfillment_status' => $order->fulfillment_status,
+
+                    'fulfillment_status' =>
+                        $order->fulfillment_status,
+
                     'created_at' => $order->created_at,
+
                     ...$this->withdrawalInformation($order),
                 ];
             });
@@ -53,8 +62,10 @@ class MyOrdersController extends Controller
             ->header('Referrer-Policy', 'no-referrer');
     }
 
-    public function show(Request $request, string $order)
-    {
+    public function show(
+        Request $request,
+        string $order
+    ) {
         $email = $this->verifiedEmail($request);
 
         if (!$email) {
@@ -93,7 +104,10 @@ class MyOrdersController extends Controller
         return Inertia::render('orders/show', [
             'order' => [
                 ...$customerOrder->attributesToArray(),
-                ...$this->withdrawalInformation($customerOrder),
+
+                ...$this->withdrawalInformation(
+                    $customerOrder
+                ),
             ],
         ])
             ->toResponse($request)
@@ -104,15 +118,25 @@ class MyOrdersController extends Controller
     /**
      * Load only customer-visible withdrawal and refund fields.
      */
-    private function customerRelations(string $email): array
-    {
+    private function customerRelations(
+        string $email
+    ): array {
         return [
             'withdrawals' => function ($query) use ($email) {
                 $query
                     ->whereRaw('LOWER(email) = ?', [$email])
+
+                    // Hide internal duplicate and invalid records.
+                    ->whereNotIn(
+                        'status',
+                        Withdrawal::RESOLVED_STATUSES
+                    )
+
+                    // Prefer verified withdrawals.
                     ->orderByRaw(
                         'CASE WHEN verified_at IS NOT NULL THEN 0 ELSE 1 END'
                     )
+
                     ->oldest('submitted_at')
                     ->oldest('id')
                     ->select([
@@ -147,8 +171,9 @@ class MyOrdersController extends Controller
     /**
      * Build safe withdrawal and refund information.
      */
-    private function withdrawalInformation(Order $order): array
-    {
+    private function withdrawalInformation(
+        Order $order
+    ): array {
         $withdrawal = $order->withdrawals->first();
 
         $refunds = $order->refunds;
@@ -158,18 +183,27 @@ class MyOrdersController extends Controller
             'refunded'
         );
 
+        // Calculate completed refunds in integer cents.
+        // The monetary model fields use two decimal places.
         $refundedAmount = $completedRefunds->sum(
             fn ($refund) => (int) str_replace(
                 '.',
                 '',
-                $refund->amount
+                (string) $refund->amount
             )
+        );
+
+        $orderTotal = (int) str_replace(
+            '.',
+            '',
+            (string) $order->total_price
         );
 
         $activeRefund = $refunds->first(
             fn ($refund) => in_array(
                 $refund->status,
                 [
+                    'created',
                     'submitting',
                     'uncertain',
                     'queued',
@@ -184,47 +218,61 @@ class MyOrdersController extends Controller
 
         $refundStatus = null;
 
+        // A full completed refund takes priority.
         if (
             $refundedAmount > 0
-            && $refundedAmount >= (int) str_replace(
-                '.',
-                '',
-                $order->total_price
-            )
+            && $refundedAmount >= $orderTotal
         ) {
             $refundStatus = 'refunded';
+
         } elseif ($activeRefund) {
             $refundStatus = in_array(
                 $activeRefund->status,
-                ['submitting', 'uncertain'],
+                [
+                    'created',
+                    'submitting',
+                    'uncertain',
+                ],
                 true
             )
                 ? 'under_review'
                 : 'pending';
+
         } elseif ($refundedAmount > 0) {
             $refundStatus = 'partially_refunded';
+
         } elseif ($latestRefund) {
-            $refundStatus = in_array(
-                $latestRefund->status,
-                ['failed', 'canceled'],
-                true
-            )
-                ? 'under_review'
-                : $latestRefund->status;
+            // Failed, canceled or unexpected refund states
+            // require administrator review.
+            $refundStatus = 'under_review';
+
         } elseif ($withdrawal?->status === 'refund_pending') {
             $refundStatus = 'awaiting_refund';
         }
 
         return [
             'withdrawal' => $withdrawal ? [
-                'reference' => $withdrawal->reference,
-                'status' => $withdrawal->status,
-                'submitted_at' => $withdrawal->submitted_at,
-                'verified_at' => $withdrawal->verified_at,
-                'return_received_at' => $withdrawal->return_received_at,
+                'reference' =>
+                    $withdrawal->reference,
+
+                'status' =>
+                    $withdrawal->status,
+
+                'submitted_at' =>
+                    $withdrawal->submitted_at,
+
+                'verified_at' =>
+                    $withdrawal->verified_at,
+
+                'return_received_at' =>
+                    $withdrawal->return_received_at,
+
                 'return_evidence_received_at' =>
                     $withdrawal->return_evidence_received_at,
-                'closed_at' => $withdrawal->closed_at,
+
+                'closed_at' =>
+                    $withdrawal->closed_at,
+
             ] : null,
 
             'refund_status' => $refundStatus,
@@ -240,6 +288,8 @@ class MyOrdersController extends Controller
                 ->sortByDesc('refunded_at')
                 ->first()?->refunded_at,
 
+            // Allow a new withdrawal when only invalid
+            // or duplicate notices exist and there are no refunds.
             'can_withdraw' =>
                 $order->status === 'paid'
                 && !$withdrawal
@@ -247,8 +297,12 @@ class MyOrdersController extends Controller
         ];
     }
 
-    private function verifiedEmail(Request $request): ?string
-    {
+    /**
+     * Get the verified customer email from the session.
+     */
+    private function verifiedEmail(
+        Request $request
+    ): ?string {
         $email = $request->session()->get(
             'order_access_email'
         );
@@ -260,7 +314,7 @@ class MyOrdersController extends Controller
 
         if (
             !is_string($email)
-            || !$email
+            || trim($email) === ''
             || $expiresAt <= now()->timestamp
         ) {
             $request->session()->forget([

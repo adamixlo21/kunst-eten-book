@@ -7,6 +7,26 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class Refund extends Model
 {
+    public const RETRYABLE_STATUSES = [
+        'failed',
+        'canceled',
+    ];
+
+    public const ACTIVE_STATUSES = [
+        'created',
+        'submitting',
+        'uncertain',
+        'queued',
+        'pending',
+        'processing',
+    ];
+
+    public const TERMINAL_STATUSES = [
+        'refunded',
+        'failed',
+        'canceled',
+    ];
+
     protected $fillable = [
         'order_id',
         'withdrawal_id',
@@ -35,5 +55,42 @@ class Refund extends Model
     public function withdrawal(): BelongsTo
     {
         return $this->belongsTo(Withdrawal::class);
+    }
+
+    public function isRetryable(): bool
+    {
+        return in_array(
+            $this->status,
+            self::RETRYABLE_STATUSES,
+            true
+        );
+    }
+
+    public function isActive(): bool
+    {
+        return in_array(
+            $this->status,
+            self::ACTIVE_STATUSES,
+            true
+        );
+    }
+
+    public function isTerminal(): bool
+    {
+        return in_array(
+            $this->status,
+            self::TERMINAL_STATUSES,
+            true
+        );
+    }
+
+    public function isRefunded(): bool
+    {
+        return $this->status === 'refunded';
+    }
+
+    public function blocksNewRefund(): bool
+    {
+        return !$this->isRetryable();
     }
 }
