@@ -154,48 +154,68 @@
 }
 
 .paintings-gallery {
+    position: relative;
+    width: 100%;
     overflow: hidden;
     padding-block: 5px;
 }
 
 .paintings-track {
+    display: flex;
+    width: max-content;
     animation: paintings-scroll-right 65s linear infinite;
     will-change: transform;
+    backface-visibility: hidden;
+    -webkit-backface-visibility: hidden;
 }
 
-/* Mobile */
+/* Mobile animation */
 @media (max-width: 640px) {
     .paintings-track {
         animation-duration: 50s;
     }
 }
 
-/* Pause on desktop hover */
+/* Pause only on devices with a real mouse */
 @media (hover: hover) and (pointer: fine) {
     .paintings-gallery:hover .paintings-track {
         animation-play-state: paused;
     }
 }
 
-/* Manual browsing */
-.paintings-gallery-static,
-.paintings-gallery:focus-within {
+/* Keyboard navigation */
+.paintings-gallery:has(:focus-visible) {
     overflow-x: auto;
     scrollbar-width: thin;
 }
 
-.paintings-gallery-static .paintings-track,
-.paintings-gallery:focus-within .paintings-track {
+.paintings-gallery:has(:focus-visible) .paintings-track {
     animation: none;
     transform: none;
     will-change: auto;
 }
 
-.paintings-gallery:focus-within .paintings-copy {
+.paintings-gallery:has(:focus-visible) .paintings-copy {
     display: none;
 }
 
-/* Accessibility */
+/* Manual browsing */
+.paintings-gallery-static {
+    overflow-x: auto;
+    scrollbar-width: thin;
+}
+
+.paintings-gallery-static .paintings-track {
+    animation: none;
+    transform: none;
+    will-change: auto;
+}
+
+.paintings-gallery-static .paintings-copy {
+    display: none;
+}
+
+/* Respect reduced motion preferences */
 @media (prefers-reduced-motion: reduce) {
     .paintings-gallery {
         overflow-x: auto;

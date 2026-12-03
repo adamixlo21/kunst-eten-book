@@ -1,4 +1,3 @@
-
 import { useState } from 'react';
 import { Link } from '@inertiajs/react';
 import { ArrowUpRight, Pause, Play } from 'lucide-react';
@@ -41,8 +40,10 @@ const paintings = [
 
 export default function PaintingsSection() {
     const reduceMotion = useReducedMotion();
+
     const [paused, setPaused] = useState(false);
 
+    const isStatic = paused || reduceMotion;
 
     return (
         <section
@@ -70,9 +71,18 @@ export default function PaintingsSection() {
                             ? false
                             : { opacity: 0, y: 20 }
                     }
-                    whileInView={{ opacity: 1, y: 0 }}
-                    viewport={{ once: true, amount: 0.2 }}
-                    transition={{ duration: 0.8, ease }}
+                    whileInView={{
+                        opacity: 1,
+                        y: 0,
+                    }}
+                    viewport={{
+                        once: true,
+                        amount: 0.2,
+                    }}
+                    transition={{
+                        duration: reduceMotion ? 0 : 0.8,
+                        ease,
+                    }}
                     className="py-12 sm:py-16 lg:py-20"
                 >
                     <h2
@@ -80,6 +90,7 @@ export default function PaintingsSection() {
                         className="font-serif text-[clamp(3rem,7vw,6rem)] font-light leading-[1.05] tracking-[-0.05em]"
                     >
                         The
+
                         <span className="italic text-[#70512f]">
                             {' '}Collection.
                         </span>
@@ -92,7 +103,7 @@ export default function PaintingsSection() {
                 </motion.div>
 
                 {/* Moving artwork gallery */}
-                <div className="relative">
+                <div className="relative min-w-0">
 
                     {/* Left edge fade */}
                     <div
@@ -108,7 +119,7 @@ export default function PaintingsSection() {
 
                     <div
                         className={`paintings-gallery ${
-                            paused || reduceMotion
+                            isStatic
                                 ? 'paintings-gallery-static'
                                 : ''
                         }`}
@@ -127,7 +138,7 @@ export default function PaintingsSection() {
                             </div>
 
                             {/* Second gallery copy */}
-                            {!paused && !reduceMotion && (
+                            {!isStatic && (
                                 <div
                                     aria-hidden="true"
                                     className="paintings-copy flex shrink-0 gap-4 pr-4 sm:gap-6 sm:pr-6 lg:gap-8 lg:pr-8"
@@ -154,9 +165,18 @@ export default function PaintingsSection() {
                             ? false
                             : { opacity: 0, y: 20 }
                     }
-                    whileInView={{ opacity: 1, y: 0 }}
-                    viewport={{ once: true, amount: 0.2 }}
-                    transition={{ duration: 0.8, ease }}
+                    whileInView={{
+                        opacity: 1,
+                        y: 0,
+                    }}
+                    viewport={{
+                        once: true,
+                        amount: 0.2,
+                    }}
+                    transition={{
+                        duration: reduceMotion ? 0 : 0.8,
+                        ease,
+                    }}
                     className="mt-12 border-t border-[#70512f]/25 pt-8 sm:mt-16 sm:pt-10 lg:mt-20"
                 >
                     <div className="flex flex-col items-start justify-between gap-8 sm:flex-row sm:items-center">
@@ -167,13 +187,13 @@ export default function PaintingsSection() {
 
                             <h3 className="mt-3 font-serif text-[clamp(1.8rem,4vw,2.8rem)] font-light leading-[1.2] tracking-[-0.035em]">
                                 Five moments.
+
                                 <span className="block italic text-[#70512f]">
                                     Five expressions.
                                 </span>
                             </h3>
                         </div>
 
-                        {/* Visible main button */}
                         <Link
                             href="/paintings"
                             className="group inline-flex min-h-12 w-full items-center justify-center gap-3 bg-[#25221f] px-7 py-4 text-sm font-semibold text-white transition-colors duration-300 hover:bg-[#70512f] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#70512f] sm:w-auto"
@@ -189,6 +209,7 @@ export default function PaintingsSection() {
                         </Link>
                     </div>
                 </motion.div>
+
             </div>
         </section>
     );
@@ -205,18 +226,23 @@ function PaintingCard({
 }) {
     return (
         <article className="w-[195px] shrink-0 sm:w-[235px] lg:w-[265px] xl:w-[280px]">
+
             <Link
                 href={`/paintings/${painting.slug}`}
+                tabIndex={duplicate ? -1 : undefined}
                 className="group block focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#70512f]"
             >
+
                 {/* Artwork image */}
                 <div className="relative aspect-[4/5] overflow-hidden bg-[#eee7dc]">
+
                     <img
                         src={painting.image}
-                        alt={painting.title}
-                        loading="lazy"
+                        alt={duplicate ? '' : painting.title}
+                        loading="eager"
                         decoding="async"
-                        className="h-full w-full object-cover transition-transform duration-700 motion-safe:group-hover:scale-[1.035]"
+                        draggable={false}
+                        className="block h-full w-full object-cover transition-transform duration-700 motion-safe:group-hover:scale-[1.035]"
                     />
 
                     {/* Artwork number */}
@@ -263,6 +289,7 @@ function PaintingCard({
                         />
                     </div>
                 </div>
+
             </Link>
         </article>
     );
