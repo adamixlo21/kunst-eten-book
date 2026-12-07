@@ -10,6 +10,7 @@ use Mollie\Laravel\Facades\Mollie;
 use Mollie\Api\MollieApiClient;
 use Mollie\Api\Fake\MockResponse;
 use Mollie\Api\Http\Requests\GetPaymentRequest;
+use Mollie\Api\Http\Requests\CreatePaymentRequest;
 
 beforeEach(function () {
     Mail::fake();
@@ -510,6 +511,131 @@ test('payment verification failures do not allow retrying', function () {
 
     expect($order->fresh()->status)
         ->toBe('open');
+
+    $client->assertSentCount(1);
+
+    Mail::assertNothingSent();
+});
+test('conflicting remote payment statuses prevent checkout retry', function (
+    string $localStatus,
+    string $remoteStatus
+) {
+    $order = createPaymentTestOrder($localStatus);
+
+    mockMolliePayment(
+        $order,
+        fakeMolliePayment($order, $remoteStatus)
+    );
+
+    $this->withSession([
+        'checkout_order_ids' => [$order->id],
+    ])
+        ->get(route('checkout.success', $order))
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page
+            ->where('order.status', $localStatus)
+            ->where('can_retry', false)
+        );
+
+    expect($order->fresh()->status)
+        ->toBe($localStatus);
+
+    Mail::assertNothingSent();
+
+})->with([
+    ['failed', 'open'],
+    ['failed', 'pending'],
+    ['failed', 'authorized'],
+    ['canceled', 'open'],
+    ['expired', 'open'],
+    ['failed', 'canceled'],
+]);
+test('checkout creates only one Mollie payment per checkout token', function () {
+    $token = (string) Str::uuid();
+
+    $checkoutUrl =
+        'https://www.mollie.com/checkout/test-payment';
+
+    $client = MollieApiClient::fake([
+        CreatePaymentRequest::class => new MockResponse(
+            body: [
+                'resource' => 'payment',
+                'id' => 'tr_test987654321',
+                'mode' => 'test',
+                'status' => 'open',
+
+                'amount' => [
+                    'currency' => 'EUR',
+                    'value' => '249.99',
+                ],
+
+                'description' => 'Test payment',
+
+                'metadata' => [
+                    'order_id' => 1,
+                ],
+
+                'createdAt' => now()->toIso8601String(),
+
+                '_links' => [
+                    'self' => [
+                        'href' =>
+                            'https://api.mollie.com/v2/payments/tr_test987654321',
+
+                        'type' => 'application/hal+json',
+                    ],
+
+                    'checkout' => [
+                        'href' => $checkoutUrl,
+                        'type' => 'text/html',
+                    ],
+                ],
+            ],
+            status: 201
+        ),
+    ]);
+
+    Mollie::swap($client);
+
+    $data = [
+        'name' => 'Test Customer',
+        'email' => 'customer@example.com',
+        'phone' => '+31612345678',
+        'address' => 'Teststraat 10',
+        'postal_code' => '1234 AB',
+        'city' => 'Harderwijk',
+        'quantity' => 1,
+        'checkout_token' => $token,
+    ];
+
+    $this->withSession([
+        'checkout_tokens' => [$token],
+    ])
+        ->post(route('orders.store'), $data)
+        ->assertRedirect($checkoutUrl);
+
+    $this->assertDatabaseCount('orders', 1);
+
+    $order = Order::firstOrFail();
+
+    expect($order->checkout_token)
+        ->toBe($token);
+
+    expect($order->mollie_payment_id)
+        ->toBe('tr_test987654321');
+
+    expect($order->total_price)
+        ->toBe('249.99');
+
+    expect($order->status)
+        ->toBe('open');
+
+    $this->post(route('orders.store'), $data)
+        ->assertRedirect(
+            route('checkout.success', $order)
+        );
+
+    $this->assertDatabaseCount('orders', 1);
 
     $client->assertSentCount(1);
 

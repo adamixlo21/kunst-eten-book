@@ -177,9 +177,27 @@ class OrderController extends Controller
         }
 
         try {
-            $payment = Mollie::api()
-                ->payments
-                ->create($paymentData);
+            // Use the persistent checkout token as the
+            // Mollie API idempotency key.
+            //
+            // This provides additional protection against
+            // duplicate payment creation.
+            $client = Mollie::api();
+
+            $client->setIdempotencyKey(
+                $order->checkout_token
+            );
+
+            try {
+                $payment = $client
+                    ->payments
+                    ->create($paymentData);
+
+            } finally {
+                // Prevent this custom idempotency key
+                // from being reused by another operation.
+                $client->setIdempotencyKey(null);
+            }
 
             $order->update([
                 'mollie_payment_id' => $payment->id,
@@ -232,6 +250,7 @@ class OrderController extends Controller
             ]
         );
     }
+
     /**
      * Check the payment when the customer returns.
      */
@@ -271,12 +290,20 @@ class OrderController extends Controller
         $checkoutUrl = null;
         $paymentCheckFailed = false;
         $paymentVerified = false;
+        $remoteStatus = null;
 
         if ($order->mollie_payment_id) {
             try {
                 $payment = Mollie::api()
                     ->payments
                     ->get($order->mollie_payment_id);
+
+                // Remember the latest status reported
+                // directly by Mollie.
+                $remoteStatus =
+                    $payment->status instanceof BackedEnum
+                        ? $payment->status->value
+                        : $payment->status;
 
                 $this->synchronizePayment(
                     $order,
@@ -312,9 +339,13 @@ class OrderController extends Controller
         return Inertia::render('checkout-success', [
             'order' => [
                 'id' => $order->id,
+
                 'name' => $order->name,
+
                 'quantity' => $order->quantity,
+
                 'total_price' => $order->total_price,
+
                 'status' => $order->status,
             ],
 
@@ -323,10 +354,14 @@ class OrderController extends Controller
             'payment_check_failed' =>
                 $paymentCheckFailed,
 
+            // Only allow a new checkout when Mollie
+            // confirms the same retryable payment status
+            // as the local order.
             'can_retry' =>
                 $paymentVerified
                 && !$paymentCheckFailed
-                && $order->canRetryPayment(),
+                && $order->canRetryPayment()
+                && $remoteStatus === $order->status,
         ])
             ->toResponse($request)
             ->header(
@@ -524,6 +559,9 @@ class OrderController extends Controller
             );
     }
 
+    /**
+     * Redirect customers to secure order access.
+     */
     private function redirectToOrderAccess()
     {
         return redirect()

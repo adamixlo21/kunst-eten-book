@@ -328,12 +328,15 @@ class OrderController extends Controller
             ]);
 
         } catch (\Throwable $exception) {
+            Order::query()
+                ->whereKey($order->id)
+                ->where('shipping_email_status', 'sending')
+                ->update([
+                    'shipping_email_status' => 'uncertain',
+                ]);
+
             Log::error(
                 'Shipping email delivery uncertain or failed',
-                [
-                    'order_id' => $order->id,
-                    'error' => $exception->getMessage(),
-                ]
             );
 
             return redirect()

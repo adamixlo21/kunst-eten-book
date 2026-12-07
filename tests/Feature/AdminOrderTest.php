@@ -1001,3 +1001,35 @@ test('blocked fulfillment updates cannot change tracking information', function 
 
     Mail::assertNothingSent();
 });
+test('uncertain shipping emails are not automatically resent', function () {
+    $admin = adminOrderTestAdmin();
+
+    $order = adminOrderTestOrder(
+        fulfillment: 'shipped'
+    );
+
+    $order->update([
+        'shipping_email_status' => 'uncertain',
+        'shipping_email_sent_at' => null,
+    ]);
+
+    $this->actingAs($admin)
+        ->patch(
+            adminOrderFulfillmentUrl($order),
+            adminOrderShippingData()
+        )
+        ->assertSessionHasNoErrors();
+
+    $order->refresh();
+
+    expect($order->shipping_email_status)
+        ->toBe('uncertain');
+
+    expect($order->shipping_email_sent_at)
+        ->toBeNull();
+
+    expect($order->fulfillment_status)
+        ->toBe('shipped');
+
+    Mail::assertNothingSent();
+});
