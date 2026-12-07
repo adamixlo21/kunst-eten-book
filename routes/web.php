@@ -3,6 +3,7 @@
 use Illuminate\Http\Request;
 use Inertia\Inertia;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Str;
 
 
 use App\Http\Controllers\Admin\DashboardController as AdminDashboardController;
@@ -28,15 +29,38 @@ use App\Http\Controllers\WithdrawalController;
 
 Route::get('/', [HomeController::class, 'index'])->name('home');
 
-Route::post('/orders', [OrderController::class, 'store'])->name('orders.store');
+Route::post('/orders', [OrderController::class, 'store'])
+    ->block(120, 10)
+    ->name('orders.store');
 
 Route::get('/checkout', function (Request $request) {
-    $quantity = max(1, (int) $request->query('quantity', 1));
+    $quantity = max(
+        1,
+        (int) $request->query('quantity', 1)
+    );
+
+    $checkoutToken = (string) Str::uuid();
+
+    $tokens = $request->session()->get(
+        'checkout_tokens',
+        []
+    );
+
+    $tokens[] = $checkoutToken;
+
+    $request->session()->put(
+        'checkout_tokens',
+        array_slice($tokens, -20)
+    );
 
     return Inertia::render('checkout', [
         'quantity' => $quantity,
-    ]);
-})->name('checkout');
+        'checkout_token' => $checkoutToken,
+    ])->toResponse($request)
+        ->header('Cache-Control', 'no-store, private');
+
+})->block(120, 10)->name('checkout');
+
 
 Route::get('/payment/return/{order}', [OrderController::class, 'paymentReturn'])
     ->name('payment.return');
